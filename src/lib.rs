@@ -752,7 +752,9 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
     }
 }
 
-/// Iterator over eligible (non-deferred) mempool entries.
+/// Iterator over mempool entries: the eligible (non-deferred) ones
+/// ([`Mempool::eligible_iter`]) or every entry, Deferred ones included
+/// ([`Mempool::entries_iter`]).
 pub struct EntryIter<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> {
     mempool: &'a Mempool<COMPACT_BYTES, MAX_ENTRIES>,
     idx: usize,
@@ -1944,7 +1946,7 @@ mod tests {
     fn top_n_for_exchange_orders_by_fee_per_byte() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let higher_rate = sample_node_transfer_with_fee(1, 7, 100, 600); // 600 / 101
-        let lower_rate = sample_registration_with_fee(2, 1000); // 1000 / 189
+        let lower_rate = sample_registration_with_fee(2, 1000); // 1000 / REGISTRATION_SIZE
 
         // Insert lower-rate first to prove the iterator is not index-order.
         assert!(matches!(
