@@ -654,10 +654,24 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
 
     /// Yields borrowed `TransactionView<'_>`s for all currently-eligible
     /// (non-deferred) mempool entries. No allocation, no state mutation.
-    pub fn eligible_iter(&self) -> EligibleIter<'_, COMPACT_BYTES, MAX_ENTRIES> {
-        EligibleIter {
+    pub fn eligible_iter(&self) -> EntryIter<'_, COMPACT_BYTES, MAX_ENTRIES> {
+        EntryIter {
             mempool: self,
             idx: 0,
+            include_deferred: false,
+        }
+    }
+
+    /// Yields borrowed `TransactionView<'_>`s for every mempool entry, Deferred
+    /// entries included: the blockchain's FR14 Duplicate-in-mempool search
+    /// compares each against its uniqueness key (Story 7.3, DEC-351). The key
+    /// itself is the blockchain's; this crate knows none. No allocation, no state
+    /// mutation.
+    pub fn entries_iter(&self) -> EntryIter<'_, COMPACT_BYTES, MAX_ENTRIES> {
+        EntryIter {
+            mempool: self,
+            idx: 0,
+            include_deferred: true,
         }
     }
 
@@ -739,13 +753,14 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
 }
 
 /// Iterator over eligible (non-deferred) mempool entries.
-pub struct EligibleIter<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> {
+pub struct EntryIter<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> {
     mempool: &'a Mempool<COMPACT_BYTES, MAX_ENTRIES>,
     idx: usize,
+    include_deferred: bool,
 }
 
 impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
-    for EligibleIter<'a, COMPACT_BYTES, MAX_ENTRIES>
+    for EntryIter<'a, COMPACT_BYTES, MAX_ENTRIES>
 {
     type Item = TransactionView<'a>;
 
@@ -754,7 +769,7 @@ impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
             let slot = self.idx;
             self.idx += 1;
             if let Some(entry) = &self.mempool.index[slot] {
-                if entry.is_deferred {
+                if entry.is_deferred && !self.include_deferred {
                     continue;
                 }
                 let start = entry.start as usize;
@@ -906,8 +921,8 @@ fn priority_precedes(
 /// Computes the byte-local sequence dependency used for future window-expiry
 /// removal.
 ///
-/// Node-transfer transactions carry a direct `anchor_sequence`. Registration
-/// transactions carry no anchor and therefore do not expire by this marker.
+/// Node-transfer and registration transactions carry a direct `anchor_sequence`
+/// (a registration since DEC-356).
 /// Complex transactions may have multiple balance inputs, so the minimum
 /// balance-input `anchor_sequence` is enough to decide whether any such input
 /// has fallen before the active-chain tail. UTXO inputs reference prior
@@ -920,8 +935,8 @@ fn transaction_expiry_sequence(tx: &TransactionView<'_>) -> u32 {
     if let Some(nt) = tx.as_node_transfer() {
         return nt.anchor_sequence();
     }
-    if tx.as_registration().is_some() {
-        return NO_EXPIRY_SEQUENCE;
+    if let Some(reg) = tx.as_registration() {
+        return reg.anchor_sequence();
     }
     let Some(complex) = tx.as_complex() else {
         return NO_EXPIRY_SEQUENCE;
@@ -1062,7 +1077,7 @@ mod tests {
     fn sample_registration_with_fee(new_node_id: u32, fee: u64) -> Registration {
         let pub_key = [0xBB; PUBLIC_KEY_SIZE];
         let sig = [0xCC; SIGNATURE_SIZE];
-        Registration::new(0, 0, new_node_id, 100, fee, &pub_key, &sig, &sig)
+        Registration::new(0, 5, 0, new_node_id, 100, fee, &pub_key, &sig, &sig)
     }
 
     fn test_fee(tx: &TransactionView<'_>) -> u64 {
@@ -1348,15 +1363,15 @@ mod tests {
         assert!(mp.contains(&arriving_hash));
     }
 
-    // Sized for the reference block (ten 189 B registrations fill 2016 B under
-    // Schnorr; nine 221 B / seven 269 B under BLS); a larger tier's minimum
+    // Sized for the reference block (ten 193 B registrations fill 2016 B under
+    // Schnorr; eight 225 B / seven 273 B under BLS); a larger tier's minimum
     // buffer would need a different fill.
     #[cfg(feature = "block-size-2016")]
     #[test]
     fn try_add_at_buffer_full_triggers_case_1a_eviction() {
         // Use the minimum compile-time-supported capacity and enough slots so
         // bytes, not the index, are the limiting bound. FIT registrations fit
-        // (10 × 189 = 1890 under Schnorr); one more would exceed the buffer.
+        // (10 × 193 = 1930 under Schnorr); one more would exceed the buffer.
         const MIN_BYTES: usize = MAX_BLOCK_SIZE;
         const FIT: usize = MIN_BYTES / REGISTRATION_SIZE;
         let mut mp: Mempool<MIN_BYTES, 32> = Mempool::new_for_test(0x1001, 42);
@@ -1735,9 +1750,10 @@ mod tests {
         let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
         assert_eq!(transaction_expiry_sequence(&tx), 33);
 
+        // DEC-356: a registration expires by its anchor like a transfer.
         let reg = sample_registration(7);
         let tx = TransactionView::from_bytes(reg.as_bytes()).unwrap();
-        assert_eq!(transaction_expiry_sequence(&tx), NO_EXPIRY_SEQUENCE);
+        assert_eq!(transaction_expiry_sequence(&tx), 5);
 
         let sig = [0xDD; SIGNATURE_SIZE];
         let mut complex = ComplexTransaction::new(1);
@@ -1881,6 +1897,33 @@ mod tests {
 
         let eligible_count = mp.eligible_iter().count();
         assert_eq!(eligible_count, 1);
+    }
+
+    #[test]
+    fn entries_iter_yields_deferred_entries_too() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        let nt_a = sample_node_transfer(1, 1, 100);
+        let nt_b = sample_node_transfer(2, 2, 200);
+        let tx_a = TransactionView::from_bytes(nt_a.as_bytes()).unwrap();
+        let tx_b = TransactionView::from_bytes(nt_b.as_bytes()).unwrap();
+        assert!(matches!(
+            try_add_test_tx(&mut mp, tx_a, false),
+            AddResult::Admitted
+        ));
+        assert!(matches!(
+            try_add_test_tx(&mut mp, tx_b, true),
+            AddResult::Admitted
+        ));
+
+        let mut amounts: [u64; 2] = [0; 2];
+        let mut n = 0;
+        for tx in mp.entries_iter() {
+            amounts[n] = tx.as_node_transfer().unwrap().amount();
+            n += 1;
+        }
+        assert_eq!(n, 2);
+        amounts.sort_unstable();
+        assert_eq!(amounts, [100, 200]);
     }
 
     #[test]
