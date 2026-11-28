@@ -16,26 +16,23 @@
 //! - `compact_buffer: [u8; COMPACT_BYTES]` — contiguous serialized transaction
 //!   bytes, gap-free from index 0 to `byte_usage`.
 //! - `index: [Option<IndexEntry>; MAX_ENTRIES]` — fixed-capacity index with
-//!   `(start, length, hash_crc32, transaction_fee, expiry_sequence,
-//!   is_deferred, is_own)` per entry. The contiguous-storage invariant is
-//!   enforced after every mutation.
+//!   `(start, length, hash_crc32, transaction_fee, is_deferred, is_verified,
+//!   is_own)` per entry. The contiguous-storage invariant is enforced after
+//!   every mutation.
 //!
 //! ## Story scope
 //!
 //! Story 2.1 implements the storage contract (admission when space is
 //! available, lookup, removal-with-compaction, eligibility flag toggling,
 //! borrowed iteration). Story 2.2 layers the FR33 ownership-differentiated
-//! capacity-pressure eviction on top.
+//! capacity-pressure eviction on top. Story 7.4 adds the FR32 surfaces the
+//! blockchain drives — removal and Deferred marking by a caller predicate,
+//! `clear`, and the verified bit (DEC-363..366) — while every key and window
+//! rule stays the blockchain's.
 
-use moonblokz_chain_types::{BlockView, MAX_BLOCK_SIZE, TransactionView};
+use moonblokz_chain_types::{MAX_BLOCK_SIZE, TransactionView};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::{RngCore, SeedableRng};
-
-/// Sentinel for transactions with no byte-local sequence dependency.
-///
-/// FR53 reserves `u32::MAX` as an invalid block sequence in MVP, so it is a
-/// safe in-memory marker for "do not expire by anchor/window sequence".
-pub const NO_EXPIRY_SEQUENCE: u32 = u32::MAX;
 
 /// Index entry pointing at a transaction inside `compact_buffer`.
 ///
@@ -58,10 +55,12 @@ struct IndexEntry {
     // recomputed during iteration.
     hash_crc32: u32,
     transaction_fee: u64,
-    #[allow(dead_code)]
-    expiry_sequence: u32,
     is_deferred: bool,
-    #[allow(dead_code)]
+    // DEC-364: the entry's signatures were verified against keys on the
+    // active head's own ancestry — set at an Accepted add, cleared by the
+    // blockchain at every undo of its head. A block holding these exact
+    // bytes then skips their verification.
+    is_verified: bool,
     is_own: bool,
 }
 
@@ -105,7 +104,6 @@ pub enum CapacityPressure {
 /// Const generics:
 /// - `COMPACT_BYTES`: byte-buffer capacity (architecture §5 default: 20160).
 /// - `MAX_ENTRIES`: maximum number of indexed transactions (default: 128).
-#[allow(dead_code)] // prng consumed by Story 2.2 capacity-pressure logic
 pub struct Mempool<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> {
     compact_buffer: [u8; COMPACT_BYTES],
     index: [Option<IndexEntry>; MAX_ENTRIES],
@@ -295,11 +293,16 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
     /// The buffer-append + index-write pair remains structurally atomic:
     /// both updates happen after the space check with no intervening panic
     /// point.
+    ///
+    /// `is_verified` records that every signature of `tx` was verified against
+    /// the active chain (DEC-364): the blockchain passes it for an Accepted
+    /// transaction only.
     pub fn try_add(
         &mut self,
         tx: TransactionView<'_>,
         transaction_fee: u64,
         is_deferred: bool,
+        is_verified: bool,
     ) -> AddResult {
         let tx_len = tx.as_bytes().len();
         let arriving_is_own = is_own_transaction(&tx, self.own_node_id);
@@ -309,13 +312,19 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         }
 
         if self.has_room_for(tx_len) {
-            return self.insert_tx(tx, transaction_fee, is_deferred, arriving_is_own);
+            return self.insert_tx(
+                tx,
+                transaction_fee,
+                is_deferred,
+                is_verified,
+                arriving_is_own,
+            );
         }
 
         if arriving_is_own {
-            self.evict_for_own_arriving(tx, transaction_fee, is_deferred)
+            self.evict_for_own_arriving(tx, transaction_fee, is_deferred, is_verified)
         } else {
-            self.evict_for_non_own_arriving(tx, transaction_fee, is_deferred)
+            self.evict_for_non_own_arriving(tx, transaction_fee, is_deferred, is_verified)
         }
     }
 
@@ -336,6 +345,7 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         tx: TransactionView<'_>,
         transaction_fee: u64,
         is_deferred: bool,
+        is_verified: bool,
         arriving_is_own: bool,
     ) -> AddResult {
         let bytes = tx.as_bytes();
@@ -354,8 +364,8 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
             length: tx_len as u32,
             hash_crc32: crc32_ieee(&tx_hash),
             transaction_fee,
-            expiry_sequence: transaction_expiry_sequence(&tx),
             is_deferred,
+            is_verified,
             is_own: arriving_is_own,
         });
 
@@ -382,6 +392,7 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         tx: TransactionView<'_>,
         transaction_fee: u64,
         is_deferred: bool,
+        is_verified: bool,
     ) -> AddResult {
         let tx_len = tx.as_bytes().len();
 
@@ -417,7 +428,7 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
             self.compact_after_removal();
         }
 
-        self.insert_tx(tx, transaction_fee, is_deferred, false)
+        self.insert_tx(tx, transaction_fee, is_deferred, is_verified, false)
     }
 
     /// FR33 Case 2 — own arriving transaction, mempool full.
@@ -436,6 +447,7 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         tx: TransactionView<'_>,
         transaction_fee: u64,
         is_deferred: bool,
+        is_verified: bool,
     ) -> AddResult {
         let tx_len = tx.as_bytes().len();
 
@@ -475,7 +487,7 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         // Always admit for Case 2. If the invariant was violated and no
         // room could be made, `insert_tx` returns `Rejected` — defensive
         // fallback, not an expected path.
-        self.insert_tx(tx, transaction_fee, is_deferred, true)
+        self.insert_tx(tx, transaction_fee, is_deferred, is_verified, true)
     }
 
     /// Number of slots occupied by own transactions.
@@ -550,68 +562,110 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         self.find_by_hash(hash).is_some()
     }
 
+    /// `true` iff a transaction with the given canonical hash is present and
+    /// its signatures were verified against the active chain (DEC-364). The
+    /// blockchain skips their verification when a block carries these exact
+    /// bytes; the full hash, never the CRC32 prefilter alone, decides.
+    pub fn verified_by_hash(&self, hash: &[u8; 32]) -> bool {
+        self.find_entry_by_hash(hash)
+            .is_some_and(|entry| entry.is_verified)
+    }
+
+    /// Clears every entry's verified bit (DEC-364): the blockchain calls it
+    /// when it undoes its active head, after which a key an entry was verified
+    /// against may differ.
+    pub fn clear_verified(&mut self) {
+        for entry in self.index.iter_mut().flatten() {
+            entry.is_verified = false;
+        }
+    }
+
     /// Returns the serialized bytes for a transaction already stored in the
-    /// compact buffer. Private helper so `get_by_hash` and `contains` share
-    /// exactly one scan implementation.
+    /// compact buffer.
+    fn find_by_hash(&self, hash: &[u8; 32]) -> Option<&[u8]> {
+        self.find_entry_by_hash(hash)
+            .map(|entry| entry_bytes(self, entry))
+    }
+
+    /// The index entry of the transaction with canonical hash `hash`. The one
+    /// scan behind every hash lookup.
     ///
     /// `hash_crc32` is an index prefilter only. CRC32 collisions are possible,
     /// so a matching CRC is always followed by the full canonical hash check.
-    fn find_by_hash(&self, hash: &[u8; 32]) -> Option<&[u8]> {
+    fn find_entry_by_hash(&self, hash: &[u8; 32]) -> Option<&IndexEntry> {
         let hash_crc32 = crc32_ieee(hash);
-        for entry in self.index.iter().filter_map(|entry| entry.as_ref()) {
-            if entry.hash_crc32 != hash_crc32 {
-                continue;
-            }
-
-            let start = entry.start as usize;
-            let len = entry.length as usize;
-            let tx_bytes = &self.compact_buffer[start..start + len];
-            let Some(tx) = TransactionView::from_bytes(tx_bytes) else {
-                continue;
-            };
-            if &tx.hash() == hash {
-                return Some(tx_bytes);
-            }
-        }
-        None
+        self.index
+            .iter()
+            .filter_map(|entry| entry.as_ref())
+            .filter(|entry| entry.hash_crc32 == hash_crc32)
+            .find(|entry| {
+                TransactionView::from_bytes(entry_bytes(self, entry))
+                    .is_some_and(|tx| &tx.hash() == hash)
+            })
     }
 
-    /// Removes mempool entries whose serialized transaction bytes appear in an
-    /// accepted transaction block, then compacts the buffer to preserve the FR30
-    /// contiguous-storage invariant. *(Blockchain-driven invocation: Epic 7 /
-    /// FR32.)*
-    ///
-    /// Accepts a `BlockView` directly so callers do not need to materialize a
-    /// temporary array of transaction hashes on stack/RAM-constrained targets.
-    /// Non-transaction blocks are a no-op.
-    pub fn confirm_by_block_acceptance(&mut self, accepted: &BlockView<'_>) {
-        let accepted_txs = match accepted.transactions() {
-            Some(transactions) => transactions,
-            None => return,
-        };
-        let mut removed = false;
-
-        // Pass 1: null out matching slots; the byte-buffer compaction happens
-        // in pass 2. Compare canonical serialized transaction bytes directly:
-        // the accepted block already carries the exact transaction bytes.
-        for entry_opt in self.index.iter_mut() {
-            if let Some(entry) = entry_opt {
-                let start = entry.start as usize;
-                let len = entry.length as usize;
-                let tx_bytes = &self.compact_buffer[start..start + len];
-                if accepted_txs
-                    .iter()
-                    .any(|accepted_tx| accepted_tx.as_bytes() == tx_bytes)
-                {
-                    *entry_opt = None;
-                    removed = true;
-                }
+    /// Removes every entry, Deferred ones included, whose transaction `pred`
+    /// accepts, then compacts once to restore the FR30 contiguous-storage
+    /// invariant. Returns the number removed. The blockchain supplies the
+    /// FR32 rule — step (2)'s Already-confirmed relation (DEC-362), step (3)'s
+    /// window expiry (DEC-363); this crate knows neither.
+    pub fn remove_where<F>(&mut self, mut pred: F) -> u16
+    where
+        F: FnMut(&TransactionView<'_>) -> bool,
+    {
+        let mut removed = 0u16;
+        for slot in 0..MAX_ENTRIES {
+            let Some(entry) = self.index[slot].as_ref() else {
+                continue;
+            };
+            if TransactionView::from_bytes(entry_bytes(self, entry)).is_some_and(|tx| pred(&tx)) {
+                self.index[slot] = None;
+                removed += 1;
             }
         }
-
-        if removed {
+        if removed > 0 {
             self.compact_after_removal();
         }
+        removed
+    }
+
+    /// Marks Deferred every ordinary entry whose transaction `pred` accepts
+    /// (FR32 step (2), DEC-366: a competing variant of a UTXO input the block
+    /// spent). Nothing moves, and the verified bit is left as it is. Returns
+    /// the number marked.
+    pub fn defer_where<F>(&mut self, mut pred: F) -> u16
+    where
+        F: FnMut(&TransactionView<'_>) -> bool,
+    {
+        let mut marked = 0u16;
+        for slot in 0..MAX_ENTRIES {
+            let Some(entry) = self.index[slot].as_ref() else {
+                continue;
+            };
+            if entry.is_deferred {
+                continue;
+            }
+            if TransactionView::from_bytes(entry_bytes(self, entry)).is_some_and(|tx| pred(&tx)) {
+                if let Some(entry) = self.index[slot].as_mut() {
+                    entry.is_deferred = true;
+                }
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// Empties the mempool (DEC-315: a Ready → Collecting re-entry matches the
+    /// FR59 restart, which starts empty). The used buffer prefix is zeroed, as
+    /// compaction leaves every byte past `byte_usage`; the eviction stream
+    /// continues, deterministic per node.
+    pub fn clear(&mut self) {
+        self.compact_buffer[..self.byte_usage as usize].fill(0);
+        for entry in self.index.iter_mut() {
+            *entry = None;
+        }
+        self.byte_usage = 0;
+        self.entry_count = 0;
     }
 
     /// Recomputes eligibility flags via `balance_check(initializer) -> balance`.
@@ -688,13 +742,13 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         TopNIter {
             mempool: self,
             remaining: n,
-            yielded_bits: [0; 4],
+            last: None,
         }
     }
 
     /// Internal: compacts `compact_buffer` and `index` so occupied entries
     /// form a contiguous prefix from offset 0 to `byte_usage`. Called after
-    /// every `confirm_by_block_acceptance` mutation.
+    /// every removal batch (`remove_where`, an FR33 eviction).
     fn compact_after_removal(&mut self) {
         // Compact in place to avoid a second `[u8; COMPACT_BYTES]` stack
         // buffer on embedded targets. Survivors are processed in ascending
@@ -786,13 +840,15 @@ impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
 
 /// Iterator over the top eligible mempool entries in FR45 priority order.
 ///
-/// The iterator keeps only a 256-bit yielded-slot bitmap (32 bytes) and scans
-/// the fixed index on each `next()` call. This avoids allocation and avoids a
-/// temporary sorted array on RAM-constrained targets.
+/// It keeps only the slot it yielded last and scans the fixed index on each
+/// `next()` for the best entry ranked strictly after it (DEC-368):
+/// [`priority_precedes`] is a strict total order — its last key is the slot —
+/// so every eligible entry is yielded once, in order, for any `MAX_ENTRIES`.
+/// No allocation and no temporary sorted array on RAM-constrained targets.
 pub struct TopNIter<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> {
     mempool: &'a Mempool<COMPACT_BYTES, MAX_ENTRIES>,
     remaining: usize,
-    yielded_bits: [u64; 4],
+    last: Option<usize>,
 }
 
 impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
@@ -804,71 +860,63 @@ impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
         if self.remaining == 0 {
             return None;
         }
-
+        let mempool = self.mempool;
         let mut best_slot: Option<usize> = None;
 
         for slot in 0..MAX_ENTRIES {
-            if self.is_yielded(slot) {
-                continue;
-            }
-
-            let Some(entry) = self.mempool.index[slot].as_ref() else {
+            let Some(entry) = mempool.index[slot].as_ref() else {
                 continue;
             };
             if entry.is_deferred {
                 continue;
             }
-
-            let tx_bytes = entry_bytes(self.mempool, entry);
+            let tx_bytes = entry_bytes(mempool, entry);
             if TransactionView::from_bytes(tx_bytes).is_none() {
                 continue;
             }
-
-            let is_better = match best_slot {
-                Some(current_best_slot) => {
-                    let best_entry = self.mempool.index[current_best_slot]
-                        .as_ref()
-                        .expect("selected best slot must stay occupied");
-                    let best_bytes = entry_bytes(self.mempool, best_entry);
-                    priority_precedes(
-                        entry,
-                        tx_bytes,
-                        slot,
-                        best_entry,
-                        best_bytes,
-                        current_best_slot,
-                    )
-                }
-                None => true,
-            };
-
-            if is_better {
+            // Only the entries ranked after the one yielded last remain.
+            if let Some(last) = self.last
+                && !ranks_before(mempool, last, slot)
+            {
+                continue;
+            }
+            if best_slot.is_none_or(|best| ranks_before(mempool, slot, best)) {
                 best_slot = Some(slot);
             }
         }
 
         let slot = best_slot?;
-        self.mark_yielded(slot);
+        self.last = Some(slot);
         self.remaining -= 1;
 
-        let entry = self.mempool.index[slot]
+        let entry = mempool.index[slot]
             .as_ref()
             .expect("selected top slot must stay occupied");
-        TransactionView::from_bytes(entry_bytes(self.mempool, entry))
+        TransactionView::from_bytes(entry_bytes(mempool, entry))
             .map(|tx| (tx, entry.transaction_fee))
     }
 }
 
-impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize>
-    TopNIter<'a, COMPACT_BYTES, MAX_ENTRIES>
-{
-    fn is_yielded(&self, slot: usize) -> bool {
-        (self.yielded_bits[slot / 64] & (1u64 << (slot % 64))) != 0
-    }
-
-    fn mark_yielded(&mut self, slot: usize) {
-        self.yielded_bits[slot / 64] |= 1u64 << (slot % 64);
-    }
+/// Whether the entry at `slot` precedes the one at `other` in the FR45
+/// priority order. Both slots are occupied: the iterator borrows the mempool.
+fn ranks_before<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize>(
+    mempool: &Mempool<COMPACT_BYTES, MAX_ENTRIES>,
+    slot: usize,
+    other: usize,
+) -> bool {
+    let (Some(entry), Some(other_entry)) =
+        (mempool.index[slot].as_ref(), mempool.index[other].as_ref())
+    else {
+        return false;
+    };
+    priority_precedes(
+        entry,
+        entry_bytes(mempool, entry),
+        slot,
+        other_entry,
+        entry_bytes(mempool, other_entry),
+        other,
+    )
 }
 
 // =================== internal helpers ===================
@@ -918,42 +966,6 @@ fn priority_precedes(
         core::cmp::Ordering::Greater => false,
         core::cmp::Ordering::Equal => candidate_slot < best_slot,
     }
-}
-
-/// Computes the byte-local sequence dependency used for future window-expiry
-/// removal.
-///
-/// Node-transfer and registration transactions carry a direct `anchor_sequence`
-/// (a registration since DEC-356).
-/// Complex transactions may have multiple balance inputs, so the minimum
-/// balance-input `anchor_sequence` is enough to decide whether any such input
-/// has fallen before the active-chain tail. UTXO inputs reference prior
-/// transactions by hash/output index; their containing block sequence is known
-/// only to the blockchain / UTXO cache, not to this byte-local mempool index.
-/// UTXO-only and zero-input complex transactions therefore use
-/// [`NO_EXPIRY_SEQUENCE`] here and require later blockchain-context-driven
-/// removal if needed.
-fn transaction_expiry_sequence(tx: &TransactionView<'_>) -> u32 {
-    if let Some(nt) = tx.as_node_transfer() {
-        return nt.anchor_sequence();
-    }
-    if let Some(reg) = tx.as_registration() {
-        return reg.anchor_sequence();
-    }
-    let Some(complex) = tx.as_complex() else {
-        return NO_EXPIRY_SEQUENCE;
-    };
-
-    let mut expiry_sequence = NO_EXPIRY_SEQUENCE;
-    for input in complex.inputs() {
-        if let Some(balance) = input.as_balance() {
-            let anchor = balance.anchor_sequence();
-            if anchor < expiry_sequence {
-                expiry_sequence = anchor;
-            }
-        }
-    }
-    expiry_sequence
 }
 
 /// Classifies whether `tx` is own from the local node's perspective.
@@ -1022,8 +1034,7 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use moonblokz_chain_types::{
-        ComplexTransaction, HEADER_SIZE, NODE_TRANSFER_SIZE, NodeTransfer,
-        PAYLOAD_TYPE_TRANSACTION, REGISTRATION_SIZE, Registration,
+        ComplexTransaction, NODE_TRANSFER_SIZE, NodeTransfer, REGISTRATION_SIZE, Registration,
     };
     use moonblokz_chain_types::{MAX_TRANSACTION_SIZE, PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
 
@@ -1114,7 +1125,7 @@ mod tests {
         is_deferred: bool,
     ) -> AddResult {
         let transaction_fee = test_fee(&tx);
-        mp.try_add(tx, transaction_fee, is_deferred)
+        mp.try_add(tx, transaction_fee, is_deferred, false)
     }
 
     fn set_entry_hash_crc32<const C: usize, const E: usize>(
@@ -1136,33 +1147,6 @@ mod tests {
             }
         }
         panic!("test transaction must be present in mempool");
-    }
-
-    fn transaction_block_view<'a>(buffer: &'a mut [u8], txs: &[&[u8]]) -> BlockView<'a> {
-        const PAYLOAD_TYPE_OFFSET: usize = 13;
-
-        assert!(txs.len() <= u16::MAX as usize);
-        assert!(buffer.len() >= HEADER_SIZE + 2);
-
-        buffer.fill(0);
-        buffer[0] = 1; // version
-        buffer[PAYLOAD_TYPE_OFFSET] = PAYLOAD_TYPE_TRANSACTION;
-
-        let mut offset = HEADER_SIZE;
-        buffer[offset..offset + 2].copy_from_slice(&(txs.len() as u16).to_le_bytes());
-        offset += 2;
-
-        for tx in txs {
-            let end = offset + tx.len();
-            assert!(end <= buffer.len());
-            buffer[offset..end].copy_from_slice(tx);
-            offset = end;
-        }
-
-        match BlockView::from_bytes(&buffer[..offset]) {
-            Ok(view) => view,
-            Err(_) => panic!("test transaction block must be valid"),
-        }
     }
 
     /// `init`'s field writes (`compact_buffer` filled via `write_bytes`,
@@ -1454,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_by_block_acceptance_compacts() {
+    fn remove_where_compacts() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let nts: [NodeTransfer; 3] = [
             sample_node_transfer(1, 1, 100),
@@ -1472,11 +1456,8 @@ mod tests {
         }
         assert_eq!(mp.entry_count(), 3);
 
-        // Confirm the middle one via an accepted transaction block view.
-        let mut accepted_block_bytes = [0u8; HEADER_SIZE + 2 + NODE_TRANSFER_SIZE];
-        let accepted_block =
-            transaction_block_view(&mut accepted_block_bytes, &[nts[1].as_bytes()]);
-        mp.confirm_by_block_acceptance(&accepted_block);
+        // Remove the middle one.
+        assert_eq!(mp.remove_where(|tx| tx.as_bytes() == nts[1].as_bytes()), 1);
 
         assert_eq!(mp.entry_count(), 2);
         // Buffer shrank.
@@ -1489,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_by_block_acceptance_compacts_multiple_gaps_and_clears_tail() {
+    fn remove_where_compacts_multiple_gaps_and_clears_tail() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let nt_a = sample_node_transfer(1, 42, 100);
         let reg_b = sample_registration_with_fee(7, 2);
@@ -1500,6 +1481,7 @@ mod tests {
             mp.try_add(
                 TransactionView::from_bytes(nt_a.as_bytes()).unwrap(),
                 11,
+                false,
                 false
             ),
             AddResult::Admitted
@@ -1508,7 +1490,8 @@ mod tests {
             mp.try_add(
                 TransactionView::from_bytes(reg_b.as_bytes()).unwrap(),
                 22,
-                true
+                true,
+                false
             ),
             AddResult::Admitted
         ));
@@ -1516,6 +1499,7 @@ mod tests {
             mp.try_add(
                 TransactionView::from_bytes(nt_c.as_bytes()).unwrap(),
                 33,
+                false,
                 false
             ),
             AddResult::Admitted
@@ -1524,18 +1508,15 @@ mod tests {
             mp.try_add(
                 TransactionView::from_bytes(reg_d.as_bytes()).unwrap(),
                 44,
-                true
+                true,
+                false
             ),
             AddResult::Admitted
         ));
         let old_byte_usage = mp.byte_usage() as usize;
 
-        let mut accepted_block_bytes = [0u8; HEADER_SIZE + 2 + REGISTRATION_SIZE * 2];
-        let accepted_block = transaction_block_view(
-            &mut accepted_block_bytes,
-            &[reg_b.as_bytes(), reg_d.as_bytes()],
-        );
-        mp.confirm_by_block_acceptance(&accepted_block);
+        // Both registrations are Deferred: the predicate sees every entry.
+        assert_eq!(mp.remove_where(|tx| tx.as_registration().is_some()), 2);
 
         check_invariant(&mp);
         assert_eq!(mp.entry_count(), 2);
@@ -1579,7 +1560,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_by_block_acceptance_all_removed_clears_index_and_buffer() {
+    fn remove_where_all_removed_clears_index_and_buffer() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let nt_a = sample_node_transfer(1, 1, 100);
         let nt_b = sample_node_transfer(2, 2, 200);
@@ -1602,12 +1583,7 @@ mod tests {
         ));
         let old_byte_usage = mp.byte_usage() as usize;
 
-        let mut accepted_block_bytes = [0u8; HEADER_SIZE + 2 + NODE_TRANSFER_SIZE * 2];
-        let accepted_block = transaction_block_view(
-            &mut accepted_block_bytes,
-            &[nt_a.as_bytes(), nt_b.as_bytes()],
-        );
-        mp.confirm_by_block_acceptance(&accepted_block);
+        assert_eq!(mp.remove_where(|_| true), 2);
 
         check_invariant(&mp);
         assert_eq!(mp.entry_count(), 0);
@@ -1627,7 +1603,7 @@ mod tests {
         let nt_b = sample_node_transfer(2, 2, 200);
         let nt_c = sample_node_transfer(3, 3, 300);
 
-        // Sequence: add A, add B, confirm A, add C
+        // Sequence: add A, add B, remove A, add C
         let tx_a = TransactionView::from_bytes(nt_a.as_bytes()).unwrap();
         assert!(matches!(
             try_add_test_tx(&mut mp, tx_a, false),
@@ -1642,9 +1618,7 @@ mod tests {
         ));
         check_invariant(&mp);
 
-        let mut accepted_block_bytes = [0u8; HEADER_SIZE + 2 + NODE_TRANSFER_SIZE];
-        let accepted_block = transaction_block_view(&mut accepted_block_bytes, &[nt_a.as_bytes()]);
-        mp.confirm_by_block_acceptance(&accepted_block);
+        assert_eq!(mp.remove_where(|tx| tx.as_bytes() == nt_a.as_bytes()), 1);
         check_invariant(&mp);
 
         let tx_c = TransactionView::from_bytes(nt_c.as_bytes()).unwrap();
@@ -1715,7 +1689,6 @@ mod tests {
         );
         let tx = TransactionView::from_bytes(own_by_balance_input.as_bytes()).unwrap();
         assert!(is_own_transaction(&tx, OWN_NODE_ID));
-        assert_eq!(transaction_expiry_sequence(&tx), 0);
 
         let mut own_by_balance_output = ComplexTransaction::new(1);
         assert!(own_by_balance_output.add_utxo_input(7, 0, 50, &sig).is_ok());
@@ -1726,7 +1699,6 @@ mod tests {
         );
         let tx = TransactionView::from_bytes(own_by_balance_output.as_bytes()).unwrap();
         assert!(is_own_transaction(&tx, OWN_NODE_ID));
-        assert_eq!(transaction_expiry_sequence(&tx), NO_EXPIRY_SEQUENCE);
 
         let mut zero_input_output_to_own = ComplexTransaction::new(1);
         assert!(
@@ -1736,49 +1708,12 @@ mod tests {
         );
         let tx = TransactionView::from_bytes(zero_input_output_to_own.as_bytes()).unwrap();
         assert!(!is_own_transaction(&tx, OWN_NODE_ID));
-        assert_eq!(transaction_expiry_sequence(&tx), NO_EXPIRY_SEQUENCE);
 
         let mut utxo_only = ComplexTransaction::new(1);
         assert!(utxo_only.add_utxo_input(7, 0, 50, &sig).is_ok());
         assert!(utxo_only.add_utxo_output(&address, 50).is_ok());
         let tx = TransactionView::from_bytes(utxo_only.as_bytes()).unwrap();
         assert!(!is_own_transaction(&tx, OWN_NODE_ID));
-        assert_eq!(transaction_expiry_sequence(&tx), NO_EXPIRY_SEQUENCE);
-    }
-
-    #[test]
-    fn expiry_sequence_follows_anchor_dependencies() {
-        let nt = sample_node_transfer_with_anchor(0, 33, 1, 100);
-        let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
-        assert_eq!(transaction_expiry_sequence(&tx), 33);
-
-        // DEC-356: a registration expires by its anchor like a transfer.
-        let reg = sample_registration(7);
-        let tx = TransactionView::from_bytes(reg.as_bytes()).unwrap();
-        assert_eq!(transaction_expiry_sequence(&tx), 5);
-
-        let sig = [0xDD; SIGNATURE_SIZE];
-        let mut complex = ComplexTransaction::new(1);
-        assert!(complex.add_balance_input(42, 1, 50, 0, &sig).is_ok());
-        assert!(complex.add_balance_input(7, 2, 25, 0, &sig).is_ok());
-        let tx = TransactionView::from_bytes(complex.as_bytes()).unwrap();
-        assert_eq!(transaction_expiry_sequence(&tx), 7);
-    }
-
-    #[test]
-    fn try_add_records_expiry_sequence() {
-        let mut mp = TestMempool::new_for_test(0x1234, 42);
-        let nt = sample_node_transfer_with_anchor(11, 22, 42, 100);
-        assert!(matches!(
-            try_add_test_tx(
-                &mut mp,
-                TransactionView::from_bytes(nt.as_bytes()).unwrap(),
-                false
-            ),
-            AddResult::Admitted
-        ));
-        let entry = mp.index.iter().find_map(|entry| entry.as_ref()).unwrap();
-        assert_eq!(entry.expiry_sequence, 22);
     }
 
     #[test]
@@ -1806,6 +1741,7 @@ mod tests {
             mp.try_add(
                 TransactionView::from_bytes(nt.as_bytes()).unwrap(),
                 77,
+                false,
                 false
             ),
             AddResult::Admitted
@@ -2299,7 +2235,7 @@ mod tests {
                     (
                         entry.transaction_fee,
                         entry.hash_crc32,
-                        entry.expiry_sequence,
+                        u32::from(entry.is_deferred) | u32::from(entry.is_verified) << 1,
                         if entry.is_own { 1 } else { 0 },
                         entry.start,
                         entry.length,
@@ -2335,5 +2271,209 @@ mod tests {
             let _ = try_add_test_tx(&mut mp, tx, false);
             check_invariant(&mp);
         }
+    }
+
+    fn entry_of<'a, const C: usize, const E: usize>(
+        mp: &'a Mempool<C, E>,
+        tx_bytes: &[u8],
+    ) -> &'a IndexEntry {
+        mp.index
+            .iter()
+            .flatten()
+            .find(|entry| entry_bytes(mp, entry) == tx_bytes)
+            .expect("transaction must be present")
+    }
+
+    /// DEC-363 / DEC-364: no stored expiry, a verified bool in the padding —
+    /// 23 B of fields in 24 B, the `Option` through the bool niche.
+    #[test]
+    fn index_entry_is_24_bytes() {
+        assert_eq!(core::mem::size_of::<Option<IndexEntry>>(), 24);
+    }
+
+    /// `remove_where` with a predicate that matches nothing changes nothing.
+    #[test]
+    fn remove_where_matching_nothing_is_a_no_op() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        for i in 0..3u64 {
+            let nt = sample_node_transfer(0, 1, 100 + i);
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                try_add_test_tx(&mut mp, tx, i == 1),
+                AddResult::Admitted
+            ));
+        }
+        let before = (mp.entry_count(), mp.byte_usage());
+        let index_before = mp.index;
+        assert_eq!(mp.remove_where(|_| false), 0);
+        assert_eq!((mp.entry_count(), mp.byte_usage()), before);
+        assert!(mp.index == index_before);
+    }
+
+    /// Every other entry, Deferred ones among them, goes in one batch; the
+    /// survivors keep their flags and the storage stays contiguous.
+    #[test]
+    fn remove_where_takes_every_other_entry_in_one_batch() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        let nts: [NodeTransfer; 6] =
+            core::array::from_fn(|i| sample_node_transfer(0, 1, 100 + i as u64));
+        for (i, nt) in nts.iter().enumerate() {
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, 1, i % 3 == 0, i % 2 == 1),
+                AddResult::Admitted
+            ));
+        }
+        let removed = mp.remove_where(|tx| {
+            nts.iter()
+                .step_by(2)
+                .any(|nt| nt.as_bytes() == tx.as_bytes())
+        });
+        assert_eq!(removed, 3);
+        check_invariant(&mp);
+        assert_eq!(mp.entry_count(), 3);
+        for (i, nt) in nts.iter().enumerate() {
+            assert_eq!(mp.contains(&nt.hash()), i % 2 == 1);
+            if i % 2 == 1 {
+                let entry = entry_of(&mp, nt.as_bytes());
+                assert_eq!(entry.is_deferred, i % 3 == 0);
+                assert!(entry.is_verified);
+            }
+        }
+    }
+
+    /// DEC-366: `defer_where` marks only the ordinary entries it matches,
+    /// moves nothing and keeps the verified bit; an already Deferred match is
+    /// not counted again.
+    #[test]
+    fn defer_where_marks_matching_ordinary_entries_in_place() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        let a = sample_node_transfer(0, 1, 100);
+        let b = sample_node_transfer(0, 2, 200);
+        let c = sample_node_transfer(0, 3, 300);
+        for (nt, deferred) in [(&a, false), (&b, true), (&c, false)] {
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, 1, deferred, !deferred),
+                AddResult::Admitted
+            ));
+        }
+        let usage = mp.byte_usage();
+        let starts: [u32; 3] = [&a, &b, &c].map(|nt| entry_of(&mp, nt.as_bytes()).start);
+        let marked =
+            mp.defer_where(|tx| tx.as_bytes() == a.as_bytes() || tx.as_bytes() == b.as_bytes());
+        assert_eq!(marked, 1, "b was Deferred already");
+        let ea = entry_of(&mp, a.as_bytes());
+        assert!(ea.is_deferred);
+        assert!(ea.is_verified, "the signature is still valid on this chain");
+        assert!(!entry_of(&mp, c.as_bytes()).is_deferred);
+        assert_eq!(mp.byte_usage(), usage);
+        assert_eq!(
+            [&a, &b, &c].map(|nt| entry_of(&mp, nt.as_bytes()).start),
+            starts
+        );
+        assert_eq!(mp.eligible_iter().count(), 1);
+    }
+
+    /// DEC-315: `clear` empties the index, zeroes the used prefix and resets
+    /// the counters; the next add starts at offset 0; the eviction stream is
+    /// not reseeded.
+    #[test]
+    fn clear_empties_and_keeps_the_eviction_stream() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        for i in 0..3u64 {
+            let nt = sample_node_transfer(0, 1, 100 + i);
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                try_add_test_tx(&mut mp, tx, false),
+                AddResult::Admitted
+            ));
+        }
+        let used = mp.byte_usage() as usize;
+        let prng_before = mp.prng.clone();
+        mp.clear();
+        assert_eq!(mp.entry_count(), 0);
+        assert_eq!(mp.byte_usage(), 0);
+        assert!(mp.index.iter().all(|entry| entry.is_none()));
+        assert!(mp.compact_buffer[..used].iter().all(|byte| *byte == 0));
+        assert!(mp.prng == prng_before);
+        let nt = sample_node_transfer(0, 1, 999);
+        let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+        assert!(matches!(
+            try_add_test_tx(&mut mp, tx, false),
+            AddResult::Admitted
+        ));
+        assert_eq!(entry_of(&mp, nt.as_bytes()).start, 0);
+        check_invariant(&mp);
+    }
+
+    /// DEC-364: the verified bit as admitted, an absent hash, and
+    /// `clear_verified`.
+    #[test]
+    fn verified_by_hash_follows_the_admitted_bit() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        let verified = sample_node_transfer(0, 1, 100);
+        let unverified = sample_node_transfer(0, 2, 200);
+        for (nt, bit) in [(&verified, true), (&unverified, false)] {
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(mp.try_add(tx, 1, false, bit), AddResult::Admitted));
+        }
+        assert!(mp.verified_by_hash(&verified.hash()));
+        assert!(!mp.verified_by_hash(&unverified.hash()));
+        assert!(!mp.verified_by_hash(&[0u8; 32]));
+        mp.clear_verified();
+        assert!(!mp.verified_by_hash(&verified.hash()));
+        assert!(mp.contains(&verified.hash()), "only the bit cleared");
+    }
+
+    /// DEC-364: a CRC32 prefilter hit on a verified entry never answers for an
+    /// unverified one — the full hash decides.
+    #[test]
+    fn verified_by_hash_confirms_a_crc_hit_with_the_full_hash() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        let first = sample_node_transfer(0, 1, 100); // verified, scanned first
+        let second = sample_node_transfer(0, 2, 200); // unverified
+        for (nt, bit) in [(&first, true), (&second, false)] {
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(mp.try_add(tx, 1, false, bit), AddResult::Admitted));
+        }
+        set_entry_hash_crc32(&mut mp, first.as_bytes(), crc32_ieee(&second.hash()));
+        assert!(!mp.verified_by_hash(&second.hash()));
+    }
+
+    /// DEC-368: `top_n` over more than 256 entries yields every entry exactly
+    /// once, in priority order (the old 256-bit bitmap indexed out of bounds
+    /// at slot 256).
+    #[test]
+    fn top_n_covers_more_than_256_entries_in_priority_order() {
+        const MANY_BYTES: usize = if MAX_BLOCK_SIZE > 300 * NODE_TRANSFER_SIZE {
+            MAX_BLOCK_SIZE
+        } else {
+            300 * NODE_TRANSFER_SIZE
+        };
+        type ManyMempool = Mempool<MANY_BYTES, 300>;
+        let mut mp = ManyMempool::new_for_test(0x1234, 42);
+        for i in 0..300u32 {
+            // Scrambled fees with ties; every transfer has the same size.
+            let fee = (i * 7919) % 97 + 1;
+            let nt = sample_node_transfer_with_fee(0, 1 + i % 50, 1_000 + u64::from(i), fee);
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, u64::from(fee), false, false),
+                AddResult::Admitted
+            ));
+        }
+        let mut seen = 0usize;
+        let mut last_fee = u64::MAX;
+        let mut hashes = [[0u8; 32]; 300];
+        for (tx, fee) in mp.top_n_for_exchange(400) {
+            assert!(fee <= last_fee, "fee per byte never rises");
+            last_fee = fee;
+            let hash = tx.hash();
+            assert!(!hashes[..seen].contains(&hash), "no entry twice");
+            hashes[seen] = hash;
+            seen += 1;
+        }
+        assert_eq!(seen, 300);
     }
 }
