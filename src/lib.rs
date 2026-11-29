@@ -671,6 +671,32 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         marked
     }
 
+    /// Sets the verified bit of every entry whose transaction `pred` accepts,
+    /// Deferred or not (DEC-374): the blockchain records a dry-run's report
+    /// that every signature was verified, here FR13's check of its chosen
+    /// candidate. Nothing moves. Returns the number of bits newly set.
+    pub fn mark_verified_where<F>(&mut self, mut pred: F) -> u16
+    where
+        F: FnMut(&TransactionView<'_>) -> bool,
+    {
+        let mut marked = 0u16;
+        for slot in 0..MAX_ENTRIES {
+            let Some(entry) = self.index[slot].as_ref() else {
+                continue;
+            };
+            if entry.is_verified {
+                continue;
+            }
+            if TransactionView::from_bytes(entry_bytes(self, entry)).is_some_and(|tx| pred(&tx)) {
+                if let Some(entry) = self.index[slot].as_mut() {
+                    entry.is_verified = true;
+                }
+                marked += 1;
+            }
+        }
+        marked
+    }
+
     /// Empties the mempool (DEC-315: a Ready → Collecting re-entry matches the
     /// FR59 restart, which starts empty). The used buffer prefix is zeroed, so
     /// every byte past `byte_usage` is zero again, as after a compaction. The
@@ -2703,5 +2729,27 @@ mod tests {
                 && flags_of(&mp, other.as_bytes()) == (true, false, true)
         });
         assert!(admitted);
+    }
+
+    /// DEC-374: `mark_verified_where` sets the bit on the matching entries
+    /// only, Deferred or not, moves nothing and counts only new bits.
+    #[test]
+    fn mark_verified_where_sets_only_the_matching_bits() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        let a = sample_node_transfer(0, 1, 100);
+        let b = sample_node_transfer(0, 1, 200);
+        add_flagged(&mut mp, &a, 5, false, false, false);
+        add_flagged(&mut mp, &b, 5, true, false, true);
+        let before = starts(&mp);
+        let target = b.as_bytes();
+        assert_eq!(mp.mark_verified_where(|tx| tx.as_bytes() == target), 1);
+        assert_eq!(flags_of(&mp, b.as_bytes()), (true, true, true));
+        assert_eq!(flags_of(&mp, a.as_bytes()), (false, false, false));
+        assert_eq!(
+            mp.mark_verified_where(|tx| tx.as_bytes() == target),
+            0,
+            "already set"
+        );
+        assert_eq!(starts(&mp), before, "nothing moved");
     }
 }
