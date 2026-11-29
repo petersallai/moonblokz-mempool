@@ -721,7 +721,9 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
     /// ones when any qualifies, else all of them. `draw` is called only when
     /// one qualifies; the pick is `draw() % count`, in slot order. The
     /// qualification rule is the blockchain's; this crate holds only the
-    /// ownership it already ranks by (FR33, FR45).
+    /// ownership it already ranks by (FR33, FR45). `qualifies` must be pure:
+    /// it is asked twice per entry (counting, then picking), and an answer
+    /// that changed between the two could leave the drawn pick unmatched.
     pub fn choose_eligible<Q, D>(&self, mut qualifies: Q, draw: D) -> Option<TransactionView<'_>>
     where
         Q: FnMut(&TransactionView<'_>, u64) -> bool,
