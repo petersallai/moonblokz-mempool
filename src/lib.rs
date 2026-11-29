@@ -26,9 +26,9 @@
 //! available, lookup, removal-with-compaction, eligibility flag toggling,
 //! borrowed iteration). Story 2.2 layers the FR33 ownership-differentiated
 //! capacity-pressure eviction on top. Story 7.4 adds the FR32 surfaces the
-//! blockchain drives — removal and Deferred marking by a caller predicate,
-//! `clear`, and the verified bit (DEC-363..366) — while every key and window
-//! rule stays the blockchain's.
+//! blockchain drives — removal (DEC-362, DEC-363) and Deferred marking
+//! (DEC-366) by a caller predicate, `clear` (DEC-315) and the verified bit
+//! (DEC-364) — while every key and window rule stays the blockchain's.
 
 use moonblokz_chain_types::{MAX_BLOCK_SIZE, TransactionView};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -656,9 +656,10 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
     }
 
     /// Empties the mempool (DEC-315: a Ready → Collecting re-entry matches the
-    /// FR59 restart, which starts empty). The used buffer prefix is zeroed, as
-    /// compaction leaves every byte past `byte_usage`; the eviction stream
-    /// continues, deterministic per node.
+    /// FR59 restart, which starts empty). The used buffer prefix is zeroed, so
+    /// every byte past `byte_usage` is zero again, as after a compaction. The
+    /// eviction stream is not reseeded: it continues from the node's seed, so
+    /// a replay of the same calls draws the same victims (FR63).
     pub fn clear(&mut self) {
         self.compact_buffer[..self.byte_usage as usize].fill(0);
         for entry in self.index.iter_mut() {
@@ -2441,9 +2442,10 @@ mod tests {
         assert!(!mp.verified_by_hash(&second.hash()));
     }
 
-    /// DEC-368: `top_n` over more than 256 entries yields every entry exactly
-    /// once, in priority order (the old 256-bit bitmap indexed out of bounds
-    /// at slot 256).
+    /// DEC-368: `top_n` over more than 256 entries yields every eligible entry
+    /// exactly once, each one ranked before the next by the full FR45 order
+    /// (the old 256-bit bitmap indexed out of bounds at slot 256); Deferred
+    /// entries are skipped; a shorter `n` yields a prefix.
     #[test]
     fn top_n_covers_more_than_256_entries_in_priority_order() {
         const MANY_BYTES: usize = if MAX_BLOCK_SIZE > 300 * NODE_TRANSFER_SIZE {
@@ -2454,26 +2456,45 @@ mod tests {
         type ManyMempool = Mempool<MANY_BYTES, 300>;
         let mut mp = ManyMempool::new_for_test(0x1234, 42);
         for i in 0..300u32 {
-            // Scrambled fees with ties; every transfer has the same size.
+            // Scrambled fees with ties, own and not own: every tie-break key
+            // is exercised; every seventh entry is Deferred.
             let fee = (i * 7919) % 97 + 1;
-            let nt = sample_node_transfer_with_fee(0, 1 + i % 50, 1_000 + u64::from(i), fee);
+            let initializer = if i % 3 == 0 { 42 } else { 1 + i % 50 };
+            let nt = sample_node_transfer_with_fee(0, initializer, 1_000 + u64::from(i), fee);
             let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
             assert!(matches!(
-                mp.try_add(tx, u64::from(fee), false, false),
+                mp.try_add(tx, u64::from(fee), i % 7 == 0, false),
                 AddResult::Admitted
             ));
         }
-        let mut seen = 0usize;
-        let mut last_fee = u64::MAX;
-        let mut hashes = [[0u8; 32]; 300];
-        for (tx, fee) in mp.top_n_for_exchange(400) {
-            assert!(fee <= last_fee, "fee per byte never rises");
-            last_fee = fee;
-            let hash = tx.hash();
-            assert!(!hashes[..seen].contains(&hash), "no entry twice");
-            hashes[seen] = hash;
-            seen += 1;
+        let slot_of = |bytes: &[u8]| {
+            (0..300)
+                .find(|&slot| {
+                    mp.index[slot]
+                        .as_ref()
+                        .is_some_and(|entry| entry_bytes(&mp, entry) == bytes)
+                })
+                .expect("a yielded entry is held")
+        };
+        let full: [usize; 300] = {
+            let mut slots = [usize::MAX; 300];
+            for (k, (tx, _)) in mp.top_n_for_exchange(400).enumerate() {
+                slots[k] = slot_of(tx.as_bytes());
+            }
+            slots
+        };
+        let eligible = 300 - (0..300).filter(|i| i % 7 == 0).count();
+        assert!(full[..eligible].iter().all(|&slot| slot != usize::MAX));
+        assert!(full[eligible..].iter().all(|&slot| slot == usize::MAX));
+        for pair in full[..eligible].windows(2) {
+            assert!(ranks_before(&mp, pair[0], pair[1]), "in priority order");
         }
-        assert_eq!(seen, 300);
+        for k in 0..eligible {
+            assert!(!full[..k].contains(&full[k]), "no entry twice");
+            assert!(!mp.index[full[k]].unwrap().is_deferred, "no Deferred entry");
+        }
+        for (k, (tx, _)) in mp.top_n_for_exchange(10).enumerate() {
+            assert_eq!(slot_of(tx.as_bytes()), full[k], "a prefix");
+        }
     }
 }
