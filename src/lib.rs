@@ -32,7 +32,8 @@
 //! 7.5 adds the FR15 surfaces — a slot cursor over the Deferred entries and
 //! their settlement (DEC-371..374), the scan-pending flag (DEC-373) — and
 //! FR13's own-first choice (DEC-376); `recheck_eligibility` is retired
-//! (DEC-314).
+//! (DEC-314). Story 7.8 orders FR33's victims by class, non-own Deferred
+//! entries first (DEC-383).
 
 use moonblokz_chain_types::{MAX_BLOCK_SIZE, TransactionView};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -80,18 +81,18 @@ struct Flags {
     is_scan_pending: bool,
 }
 
+/// FR33's victim classes in eviction order, as `(is_own, is_deferred)`:
+/// non-own Deferred, non-own ordinary, own Deferred, own ordinary (DEC-383).
+const STAGES: [(bool, bool); 4] = [(false, true), (false, false), (true, true), (true, false)];
+
 /// Outcome of [`Mempool::try_add`].
-///
-/// Story 2.1 returns only `Admitted` on the happy path or `Rejected` when
-/// the buffer / index is full. Story 2.2 introduces the FR33 capacity-
-/// pressure eviction paths that can also return `Rejected` (own-only Case 1b
-/// fallback) or `Admitted` after eviction (Cases 1a / 1b / 2).
 pub enum AddResult {
-    /// The transaction was accepted into the mempool.
+    /// The transaction was accepted into the mempool, after FR33 eviction
+    /// when it was full.
     Admitted,
-    /// The transaction was not accepted. Story 2.1: insufficient buffer or
-    /// index capacity. Story 2.2: also the FR33 Case 1b "own-only mempool"
-    /// fallback where the arriving transaction is the drawn eviction target.
+    /// The transaction was not accepted: larger than the buffer, or a
+    /// non-own arrival FR33 could not make room for — drawn itself, or a
+    /// Deferred arrival with no non-own Deferred entry left (DEC-383).
     Rejected,
 }
 
@@ -292,19 +293,12 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
 
     /// Attempts to admit `tx` into the mempool.
     ///
-    /// **Happy path (Story 2.1):** when both buffer bytes and an index slot
-    /// are available, appends `tx` and returns `Admitted`.
-    ///
-    /// **Capacity pressure (Story 2.2 / FR33):** when the mempool is full,
-    /// dispatches to ownership-differentiated uniform-random eviction:
-    ///
-    /// - **Non-own arriving (Case 1):** every random draw includes the
-    ///   arriving transaction. Existing victims are drawn from the non-own
-    ///   set while it is non-empty, then from own slots if more space is
-    ///   still needed. Drawing the arriving transaction returns `Rejected`.
-    /// - **Own arriving (Case 2):** two-stage drain — first the non-own
-    ///   set, then own slots — until enough space exists. Always admits
-    ///   (invariant: `COMPACT_BYTES ≥ MAX_BLOCK_SIZE`).
+    /// When both buffer bytes and an index slot are available, appends `tx`
+    /// and returns `Admitted`. When the mempool is full, FR33 evicts by class
+    /// until `tx` fits (`evict_for`): the arrival's ownership and, for a
+    /// non-own arrival, `is_deferred` decide which classes it may displace
+    /// (DEC-383). A Deferred arrival is own only by a signer relation
+    /// (DEC-395, [`is_own_transaction`]).
     ///
     /// The buffer-append + index-write pair remains structurally atomic:
     /// both updates happen after the space check with no intervening panic
@@ -329,7 +323,7 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
             is_scan_pending,
         };
         let tx_len = tx.as_bytes().len();
-        let arriving_is_own = is_own_transaction(&tx, self.own_node_id);
+        let arriving_is_own = is_own_transaction(&tx, self.own_node_id, !is_deferred);
 
         if tx_len > COMPACT_BYTES {
             return AddResult::Rejected;
@@ -339,11 +333,10 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
             return self.insert_tx(tx, transaction_fee, flags, arriving_is_own);
         }
 
-        if arriving_is_own {
-            self.evict_for_own_arriving(tx, transaction_fee, flags)
-        } else {
-            self.evict_for_non_own_arriving(tx, transaction_fee, flags)
+        if !self.evict_for(tx_len, arriving_is_own, flags.is_deferred) {
+            return AddResult::Rejected;
         }
+        self.insert_tx(tx, transaction_fee, flags, arriving_is_own)
     }
 
     /// Returns `true` iff both the byte buffer and the index have room for
@@ -392,166 +385,72 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         AddResult::Admitted
     }
 
-    /// FR33 Case 1 — non-own arriving transaction, mempool full.
+    /// FR33 (DEC-383, DEC-394): evicts until a transaction of `tx_len`
+    /// bytes fits, taking the classes of [`STAGES`] in order — non-own
+    /// Deferred, non-own ordinary, own Deferred, own ordinary — each victim a
+    /// uniform draw over its class in slot order. A class with no entry is
+    /// skipped without a draw, so for an own or an ordinary arrival a pool
+    /// without Deferred entries draws exactly as before Story 7.8; a non-own
+    /// Deferred arrival is refused there without a draw.
     ///
-    /// Every random draw includes the arriving transaction as a candidate.
-    /// If the arriving transaction is drawn, it is not admitted and the
-    /// current mempool state is left as-is for that draw. Otherwise the drawn
-    /// existing slot is evicted and compaction runs. Drawing repeats until
-    /// either enough room exists for admission or the arriving transaction is
-    /// drawn.
+    /// | Arrival | Classes walked | Joins the draw |
+    /// |---|---|---|
+    /// | own, Deferred or not | all four | never; always fits at the end (`COMPACT_BYTES ≥ MAX_BLOCK_SIZE`) |
+    /// | non-own ordinary | all four | from non-own ordinary on |
+    /// | non-own Deferred | non-own Deferred only | yes |
     ///
-    /// While non-own slots remain, existing victims are drawn from the non-own
-    /// set plus the arriving transaction. If non-own slots are exhausted and
-    /// more space is still needed, the draw falls back to own slots plus the
-    /// arriving transaction.
-    fn evict_for_non_own_arriving(
-        &mut self,
-        tx: TransactionView<'_>,
-        transaction_fee: u64,
-        flags: Flags,
-    ) -> AddResult {
-        let tx_len = tx.as_bytes().len();
-
-        while !self.has_room_for(tx_len) {
-            let non_own_count = self.count_non_own_slots();
-            if non_own_count > 0 {
-                let pick = (self.prng.next_u64() as usize) % (non_own_count + 1);
-                if pick == non_own_count {
-                    return AddResult::Rejected;
+    /// Returns whether the arrival now fits. When it is drawn, or its classes
+    /// run out before it fits, it is refused (`false`); the entries already
+    /// evicted stay evicted (DEC-082, DEC-394).
+    fn evict_for(&mut self, tx_len: usize, own: bool, deferred: bool) -> bool {
+        // The classes walked, and the first whose draw the arrival joins.
+        let (walked, joins_from) = match (own, deferred) {
+            (true, _) => (STAGES.len(), STAGES.len()),
+            (false, false) => (STAGES.len(), 1),
+            (false, true) => (1, 0),
+        };
+        for (stage, &(class_own, class_deferred)) in STAGES[..walked].iter().enumerate() {
+            // Each eviction removes exactly one entry of the class.
+            let mut count = self.count_in(class_own, class_deferred);
+            while count > 0 && !self.has_room_for(tx_len) {
+                let draws = count + usize::from(stage >= joins_from);
+                // `u64` arithmetic: the same victims on a 32-bit node and a
+                // 64-bit host for one seed (FR63).
+                let pick = (self.prng.next_u64() % draws as u64) as usize;
+                if pick == count {
+                    return false; // the arrival itself was drawn
                 }
-                let slot = match self.nth_non_own_slot(pick) {
-                    Some(s) => s,
-                    None => return AddResult::Rejected, // unreachable
+                let Some(slot) = self.nth_in(class_own, class_deferred, pick) else {
+                    return false; // unreachable: `pick < count`
                 };
                 self.evict_slot(slot);
                 self.compact_after_removal();
-                continue;
+                count -= 1;
             }
-
-            let own_count = self.count_own_slots();
-            if own_count == 0 {
-                return AddResult::Rejected;
-            }
-            let pick = (self.prng.next_u64() as usize) % (own_count + 1);
-            if pick == own_count {
-                return AddResult::Rejected;
-            }
-            let slot = match self.nth_own_slot(pick) {
-                Some(s) => s,
-                None => return AddResult::Rejected, // unreachable
-            };
-            self.evict_slot(slot);
-            self.compact_after_removal();
         }
-
-        self.insert_tx(tx, transaction_fee, flags, false)
+        self.has_room_for(tx_len)
     }
 
-    /// FR33 Case 2 — own arriving transaction, mempool full.
-    ///
-    /// Two-stage drain:
-    /// - Stage 1: uniform-random drain from the non-own set until either
-    ///   the arriving tx fits or the non-own set is exhausted.
-    /// - Stage 2: if still short, uniform-random drain from own slots
-    ///   (arriving is not yet in the index, so no exclusion needed) until
-    ///   the arriving tx fits.
-    ///
-    /// Always admits (invariant: `COMPACT_BYTES ≥ MAX_BLOCK_SIZE`, so
-    /// draining down to zero occupants would always free enough space).
-    fn evict_for_own_arriving(
-        &mut self,
-        tx: TransactionView<'_>,
-        transaction_fee: u64,
-        flags: Flags,
-    ) -> AddResult {
-        let tx_len = tx.as_bytes().len();
-
-        // Stage 1: drain non-own
-        while !self.has_room_for(tx_len) {
-            let non_own_count = self.count_non_own_slots();
-            if non_own_count == 0 {
-                break;
-            }
-            let pick = (self.prng.next_u64() as usize) % non_own_count;
-            let slot = match self.nth_non_own_slot(pick) {
-                Some(s) => s,
-                None => break, // unreachable given non_own_count > 0
-            };
-            self.evict_slot(slot);
-            self.compact_after_removal();
-        }
-
-        // Stage 2: drain own if still short
-        while !self.has_room_for(tx_len) {
-            let own_count = self.count_own_slots();
-            if own_count == 0 {
-                // Would only happen if COMPACT_BYTES < tx_len — violates the
-                // "COMPACT_BYTES ≥ MAX_BLOCK_SIZE" invariant. Defensive break
-                // so we don't loop forever.
-                break;
-            }
-            let pick = (self.prng.next_u64() as usize) % own_count;
-            let slot = match self.nth_own_slot(pick) {
-                Some(s) => s,
-                None => break,
-            };
-            self.evict_slot(slot);
-            self.compact_after_removal();
-        }
-
-        // Always admit for Case 2. If the invariant was violated and no
-        // room could be made, `insert_tx` returns `Rejected` — defensive
-        // fallback, not an expected path.
-        self.insert_tx(tx, transaction_fee, flags, true)
-    }
-
-    /// Number of slots occupied by own transactions.
-    fn count_own_slots(&self) -> usize {
+    /// Number of entries in the FR33 class (`own`, `deferred`).
+    fn count_in(&self, own: bool, deferred: bool) -> usize {
         self.index
             .iter()
-            .filter(|e| matches!(e, Some(entry) if entry.is_own))
+            .flatten()
+            .filter(|entry| entry.is_own == own && entry.is_deferred == deferred)
             .count()
     }
 
-    /// Number of slots occupied by non-own transactions.
-    fn count_non_own_slots(&self) -> usize {
+    /// The slot of the `n`-th entry (0-indexed, slot order) of the FR33 class
+    /// (`own`, `deferred`), `None` past its last.
+    fn nth_in(&self, own: bool, deferred: bool, n: usize) -> Option<usize> {
         self.index
             .iter()
-            .filter(|e| matches!(e, Some(entry) if !entry.is_own))
-            .count()
-    }
-
-    /// Returns the slot index of the `n`-th own transaction (0-indexed).
-    fn nth_own_slot(&self, n: usize) -> Option<usize> {
-        let mut counter = 0usize;
-        for (i, e) in self.index.iter().enumerate() {
-            if let Some(entry) = e
-                && entry.is_own
-            {
-                if counter == n {
-                    return Some(i);
-                }
-                counter += 1;
-            }
-        }
-        None
-    }
-
-    /// Returns the slot index of the `n`-th non-own transaction (0-indexed).
-    fn nth_non_own_slot(&self, n: usize) -> Option<usize> {
-        let mut counter = 0usize;
-        for (i, e) in self.index.iter().enumerate() {
-            if let Some(entry) = e
-                && !entry.is_own
-            {
-                if counter == n {
-                    return Some(i);
-                }
-                counter += 1;
-            }
-        }
-        None
+            .enumerate()
+            .filter(|(_, slot)| {
+                slot.is_some_and(|entry| entry.is_own == own && entry.is_deferred == deferred)
+            })
+            .nth(n)
+            .map(|(at, _)| at)
     }
 
     /// Nulls out a slot without compacting. Caller must invoke
@@ -726,17 +625,24 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
     }
 
     /// Settles the Deferred entry at `slot` after its FR15 judgment: Promoted
-    /// (`promote`) makes it ordinary, `verified` joins its verified bit
-    /// (DEC-374), and its duplicate scan is settled (DEC-373). Nothing moves;
-    /// an empty or ordinary slot is left as it is.
+    /// (`promote`) makes it ordinary and gives it the full ownership class a
+    /// Deferred arrival did not get (DEC-395), `verified` joins its verified
+    /// bit (DEC-374), and its duplicate scan is settled (DEC-373). Nothing
+    /// moves; an empty or ordinary slot is left as it is.
     pub fn settle_deferred(&mut self, slot: usize, promote: bool, verified: bool) {
-        if let Some(entry) = self
-            .index
-            .get_mut(slot)
-            .and_then(Option::as_mut)
-            .filter(|entry| entry.is_deferred)
-        {
+        let Some(&entry) = self.index.get(slot).and_then(Option::as_ref) else {
+            return;
+        };
+        if !entry.is_deferred {
+            return;
+        }
+        let is_own = entry.is_own
+            || (promote
+                && TransactionView::from_bytes(entry_bytes(self, &entry))
+                    .is_some_and(|tx| is_own_transaction(&tx, self.own_node_id, true)));
+        if let Some(entry) = self.index[slot].as_mut() {
             entry.is_deferred = !promote;
+            entry.is_own = is_own;
             entry.is_verified |= verified;
             entry.is_scan_pending = false;
         }
@@ -1056,12 +962,17 @@ fn priority_precedes(
 
 /// Classifies whether `tx` is own from the local node's perspective.
 ///
-/// Policy resolved during Story 2.1 code review:
+/// Policy resolved during Story 2.1 code review (DEC-081):
 /// - node-transfer / registration: own when `initializer == own_node_id`;
 /// - complex: own when it has at least one input and any balance input
-///   initializer or balance output receiver equals `own_node_id`;
+///   initializer or, when `by_receiver`, any balance output receiver equals
+///   `own_node_id`;
 /// - UTXO-only / zero-input complex transactions are non-own.
-fn is_own_transaction(tx: &TransactionView<'_>, own_node_id: u32) -> bool {
+///
+/// A Deferred arrival passes `by_receiver = false` (DEC-395): only a signer
+/// relation, which free junk cannot forge while the local key is known
+/// (DEC-350), makes it own; a balance output naming the local node does not.
+fn is_own_transaction(tx: &TransactionView<'_>, own_node_id: u32, by_receiver: bool) -> bool {
     if let Some(nt) = tx.as_node_transfer() {
         return nt.initializer() == own_node_id;
     }
@@ -1084,15 +995,12 @@ fn is_own_transaction(tx: &TransactionView<'_>, own_node_id: u32) -> bool {
             return true;
         }
     }
-    for output in complex.outputs() {
-        if output
-            .as_balance()
-            .is_some_and(|balance| balance.receiver() == own_node_id)
-        {
-            return true;
-        }
-    }
-    false
+    by_receiver
+        && complex.outputs().any(|output| {
+            output
+                .as_balance()
+                .is_some_and(|balance| balance.receiver() == own_node_id)
+        })
 }
 
 /// CRC32 over IEEE 802.3 polynomial (`0xEDB88320`) — same default as
@@ -1212,6 +1120,15 @@ mod tests {
     ) -> AddResult {
         let transaction_fee = test_fee(&tx);
         mp.try_add(tx, transaction_fee, is_deferred, false, false)
+    }
+
+    /// Own / non-own entry counts, Deferred or not (the pre-7.8 FR33 sets).
+    fn own_slots<const C: usize, const E: usize>(mp: &Mempool<C, E>) -> usize {
+        mp.count_in(true, false) + mp.count_in(true, true)
+    }
+
+    fn non_own_slots<const C: usize, const E: usize>(mp: &Mempool<C, E>) -> usize {
+        mp.count_in(false, false) + mp.count_in(false, true)
     }
 
     fn set_entry_hash_crc32<const C: usize, const E: usize>(
@@ -1400,10 +1317,10 @@ mod tests {
     }
 
     #[test]
-    fn try_add_at_index_full_triggers_case_1a_eviction() {
-        // Story 2.2 semantics: when the mempool is at capacity, a non-own
-        // arriving transaction triggers FR33 Case 1a — evict one uniform-
-        // random non-own slot, admit arriving. `entry_count` stays at cap.
+    fn try_add_at_index_full_triggers_case_1_eviction() {
+        // At capacity a non-own ordinary arrival (FR33 Case 1) draws among
+        // the non-own ordinary entries and itself; for this seed it evicts
+        // one and is admitted. `entry_count` stays at cap.
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let mut nt_makers: [NodeTransfer; TEST_MAX_ENTRIES] = core::array::from_fn(|i| {
             sample_node_transfer(0, 1, 100 + i as u64) // initializer=1 ≠ own_node_id=42; distinct amounts
@@ -1420,7 +1337,7 @@ mod tests {
         }
         assert_eq!(mp.entry_count() as usize, TEST_MAX_ENTRIES);
 
-        // Non-own arriving: Case 1a → eviction + admission.
+        // Non-own ordinary arrival: Case 1 → eviction + admission.
         let arriving = sample_node_transfer(0, 1, 999);
         let arriving_view = TransactionView::from_bytes(arriving.as_bytes()).unwrap();
         assert!(matches!(
@@ -1440,7 +1357,7 @@ mod tests {
     // buffer would need a different fill.
     #[cfg(feature = "block-size-2016")]
     #[test]
-    fn try_add_at_buffer_full_triggers_case_1a_eviction() {
+    fn try_add_at_buffer_full_triggers_case_1_eviction() {
         // Use the minimum compile-time-supported capacity and enough slots so
         // bytes, not the index, are the limiting bound. FIT registrations fit
         // (10 × 193 = 1930 under Schnorr); one more would exceed the buffer.
@@ -1778,7 +1695,7 @@ mod tests {
                 .is_ok()
         );
         let tx = TransactionView::from_bytes(own_by_balance_input.as_bytes()).unwrap();
-        assert!(is_own_transaction(&tx, OWN_NODE_ID));
+        assert!(is_own_transaction(&tx, OWN_NODE_ID, true));
 
         let mut own_by_balance_output = ComplexTransaction::new(1);
         assert!(own_by_balance_output.add_utxo_input(7, 0, 50, &sig).is_ok());
@@ -1788,7 +1705,7 @@ mod tests {
                 .is_ok()
         );
         let tx = TransactionView::from_bytes(own_by_balance_output.as_bytes()).unwrap();
-        assert!(is_own_transaction(&tx, OWN_NODE_ID));
+        assert!(is_own_transaction(&tx, OWN_NODE_ID, true));
 
         let mut zero_input_output_to_own = ComplexTransaction::new(1);
         assert!(
@@ -1797,13 +1714,13 @@ mod tests {
                 .is_ok()
         );
         let tx = TransactionView::from_bytes(zero_input_output_to_own.as_bytes()).unwrap();
-        assert!(!is_own_transaction(&tx, OWN_NODE_ID));
+        assert!(!is_own_transaction(&tx, OWN_NODE_ID, true));
 
         let mut utxo_only = ComplexTransaction::new(1);
         assert!(utxo_only.add_utxo_input(7, 0, 50, &sig).is_ok());
         assert!(utxo_only.add_utxo_output(&address, 50).is_ok());
         let tx = TransactionView::from_bytes(utxo_only.as_bytes()).unwrap();
-        assert!(!is_own_transaction(&tx, OWN_NODE_ID));
+        assert!(!is_own_transaction(&tx, OWN_NODE_ID, true));
     }
 
     #[test]
@@ -2129,9 +2046,9 @@ mod tests {
     }
 
     #[test]
-    fn case_1a_evicts_non_own_and_admits_non_own_arriving() {
+    fn case_1_evicts_non_own_and_admits_non_own_arriving() {
         // Own_node_id = 42; fill with non-own txs (initializer = 1), then
-        // arrive with another non-own. Case 1a — one non-own evicted.
+        // arrive with another non-own ordinary one (Case 1): one non-own evicted.
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         for i in 0..TEST_MAX_ENTRIES {
             let nt = sample_node_transfer(0, 1, 100 + i as u64);
@@ -2153,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn case_1b_own_only_mempool_arriving_non_own_seed_hits_own_or_arriving() {
+    fn case_1_own_only_mempool_arriving_non_own_seed_hits_own_or_arriving() {
         // Fill mempool with own txs (initializer = own_node_id = 42), then
         // arrive with a non-own tx (initializer = 1). The draw picks from
         // {own_slots ∪ arriving}: total = own_count + 1. Depending on the
@@ -2165,35 +2082,35 @@ mod tests {
             let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
             let _ = try_add_test_tx(&mut mp, tx, false);
         }
-        assert_eq!(mp.count_own_slots(), TEST_MAX_ENTRIES);
-        assert_eq!(mp.count_non_own_slots(), 0);
+        assert_eq!(own_slots(&mp), TEST_MAX_ENTRIES);
+        assert_eq!(non_own_slots(&mp), 0);
 
         let arriving = sample_node_transfer(0, 1, 9999); // non-own
         let arriving_view = TransactionView::from_bytes(arriving.as_bytes()).unwrap();
         let result = try_add_test_tx(&mut mp, arriving_view, false);
         // Result is deterministic under fixed seed — either Admitted (own
-        // evicted) or Rejected (arriving drawn). Both are valid Case 1b
+        // evicted) or Rejected (arriving drawn). Both are valid Case 1
         // outcomes; the test verifies the class, not the specific outcome.
         match result {
             AddResult::Admitted => {
                 // The arriving must have replaced an own slot.
                 assert_eq!(mp.entry_count() as usize, TEST_MAX_ENTRIES);
-                assert!(mp.count_non_own_slots() == 1);
-                assert!(mp.count_own_slots() == TEST_MAX_ENTRIES - 1);
+                assert!(non_own_slots(&mp) == 1);
+                assert!(own_slots(&mp) == TEST_MAX_ENTRIES - 1);
             }
             AddResult::Rejected => {
                 // Mempool unchanged.
                 assert_eq!(mp.entry_count() as usize, TEST_MAX_ENTRIES);
-                assert_eq!(mp.count_own_slots(), TEST_MAX_ENTRIES);
-                assert_eq!(mp.count_non_own_slots(), 0);
+                assert_eq!(own_slots(&mp), TEST_MAX_ENTRIES);
+                assert_eq!(non_own_slots(&mp), 0);
             }
         }
     }
 
     #[test]
-    fn case_2_own_arriving_stage_1_drains_non_own() {
+    fn case_3_own_arriving_drains_non_own_first() {
         // Mix: 4 non-own + 4 own = 8 (TEST_MAX_ENTRIES). Own arriving.
-        // Stage 1 must drain a non-own; the arriving tx admitted.
+        // FR33 Case 3: a non-own entry goes first; the arriving tx admitted.
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         for i in 0..4 {
             let nt = sample_node_transfer(0, 1, 100 + i as u64); // non-own
@@ -2205,8 +2122,8 @@ mod tests {
             let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
             let _ = try_add_test_tx(&mut mp, tx, false);
         }
-        assert_eq!(mp.count_own_slots(), 4);
-        assert_eq!(mp.count_non_own_slots(), 4);
+        assert_eq!(own_slots(&mp), 4);
+        assert_eq!(non_own_slots(&mp), 4);
 
         let arriving = sample_node_transfer(0, 42, 9999); // own
         let arriving_view = TransactionView::from_bytes(arriving.as_bytes()).unwrap();
@@ -2214,8 +2131,8 @@ mod tests {
             try_add_test_tx(&mut mp, arriving_view, false),
             AddResult::Admitted
         ));
-        // Non-own count must have decreased (Stage 1 drained ≥ 1).
-        assert!(mp.count_non_own_slots() < 4);
+        // Non-own count must have decreased (a non-own class drained first).
+        assert!(non_own_slots(&mp) < 4);
         // Arriving present.
         let arriving_hash = TransactionView::from_bytes(arriving.as_bytes())
             .unwrap()
@@ -2224,16 +2141,16 @@ mod tests {
     }
 
     #[test]
-    fn case_2_own_arriving_stage_2_drains_own_when_no_non_own() {
-        // Fill with own txs only, then own arriving. Stage 1 does nothing
-        // (no non-own), Stage 2 drains one own.
+    fn case_3_own_arriving_drains_own_when_no_non_own() {
+        // Fill with own txs only, then own arriving (Case 3): the non-own
+        // classes are empty, so one own entry goes.
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         for i in 0..TEST_MAX_ENTRIES {
             let nt = sample_node_transfer(0, 42, 100 + i as u64); // own
             let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
             let _ = try_add_test_tx(&mut mp, tx, false);
         }
-        assert_eq!(mp.count_own_slots(), TEST_MAX_ENTRIES);
+        assert_eq!(own_slots(&mp), TEST_MAX_ENTRIES);
 
         let arriving = sample_node_transfer(0, 42, 9999); // own
         let arriving_view = TransactionView::from_bytes(arriving.as_bytes()).unwrap();
@@ -2246,7 +2163,7 @@ mod tests {
             .unwrap()
             .hash();
         assert!(mp.contains(&arriving_hash));
-        // Still MAX_ENTRIES total — Stage 2 evicted exactly one own to make
+        // Still MAX_ENTRIES total — exactly one own entry evicted to make
         // room for arriving.
         assert_eq!(mp.entry_count() as usize, TEST_MAX_ENTRIES);
     }
@@ -2306,7 +2223,7 @@ mod tests {
         }
         check_invariant(&mp);
 
-        // Trigger 5 evictions with own-arriving (Case 2)
+        // Trigger 5 evictions with own arrivals (Case 3)
         for i in 0..5 {
             let nt = sample_node_transfer(0, 42, 9000 + i as u64);
             let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
@@ -2701,13 +2618,15 @@ mod tests {
     /// DEC-373: the scan-pending flag survives every FR33 admission path.
     #[test]
     fn the_scan_flag_survives_eviction() {
+        // Non-own entries, the first two Deferred (something a non-own
+        // Deferred arrival may displace, DEC-383).
         let fill = |mp: &mut TestMempool| {
             for i in 0..TEST_MAX_ENTRIES as u64 {
                 add_flagged(
                     mp,
                     &sample_node_transfer(0, 1, 100 + i),
                     5,
-                    false,
+                    i < 2,
                     false,
                     false,
                 );
@@ -2715,11 +2634,12 @@ mod tests {
         };
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         fill(&mut mp);
-        // Case 2: an own arrival always admits.
+        // FR33 Case 3: an own arrival always admits.
         let own = sample_node_transfer(0, 42, 999);
         add_flagged(&mut mp, &own, 5, true, true, true);
         assert_eq!(flags_of(&mp, own.as_bytes()), (true, true, true));
-        // Case 1: a non-own arrival admits for some draw.
+        // FR33 Case 2: a non-own Deferred arrival admits for some draw among
+        // the non-own Deferred entries and itself.
         let other = sample_node_transfer(0, 3, 999);
         let admitted = (0..64u64).any(|seed| {
             let mut mp = TestMempool::new_for_test(seed, 42);
@@ -2751,5 +2671,478 @@ mod tests {
             "already set"
         );
         assert_eq!(starts(&mp), before, "nothing moved");
+    }
+
+    // ============ Story 7.8 tests (DEC-383, DEC-394) ============
+
+    /// Entries per FR33 victim class, in eviction order: ND, NO, OD, OO.
+    fn class_counts<const C: usize, const E: usize>(mp: &Mempool<C, E>) -> [usize; 4] {
+        STAGES.map(|(own, deferred)| mp.count_in(own, deferred))
+    }
+
+    /// A full pool of two entries per class (`TEST_MAX_ENTRIES = 8`): ND by
+    /// node #1, NO by node #2, OD and OO by the local node #42.
+    fn two_per_class(seed: u64) -> TestMempool {
+        let mut mp = TestMempool::new_for_test(seed, 42);
+        for (k, (initializer, deferred)) in [(1, true), (2, false), (42, true), (42, false)]
+            .into_iter()
+            .enumerate()
+        {
+            for i in 0..2u64 {
+                let nt = sample_node_transfer(0, initializer, 100 + 10 * k as u64 + i);
+                add_flagged(&mut mp, &nt, 5, deferred, false, false);
+            }
+        }
+        assert_eq!(class_counts(&mp), [2, 2, 2, 2]);
+        mp
+    }
+
+    /// Every field of every slot, plus the totals.
+    type Pool = (
+        [Option<(u32, u32, u32, u64, bool, bool, bool, bool)>; TEST_MAX_ENTRIES],
+        u32,
+        u16,
+    );
+
+    fn pool(mp: &TestMempool) -> Pool {
+        (
+            core::array::from_fn(|i| {
+                mp.index[i].map(|e| {
+                    (
+                        e.start,
+                        e.length,
+                        e.hash_crc32,
+                        e.transaction_fee,
+                        e.is_deferred,
+                        e.is_verified,
+                        e.is_scan_pending,
+                        e.is_own,
+                    )
+                })
+            }),
+            mp.byte_usage(),
+            mp.entry_count(),
+        )
+    }
+
+    fn arrive(mp: &mut TestMempool, nt: &NodeTransfer, deferred: bool) -> AddResult {
+        let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+        mp.try_add(tx, 5, deferred, false, false)
+    }
+
+    /// AC2: an ordinary non-own arrival takes a non-own Deferred entry first,
+    /// without joining that draw, so it is never refused while one remains.
+    #[test]
+    fn an_ordinary_arrival_evicts_non_own_deferred_first() {
+        for seed in 0..64u64 {
+            let mut mp = two_per_class(seed);
+            for n in 0..2usize {
+                let nt = sample_node_transfer(0, 3, 9000 + n as u64);
+                assert!(matches!(arrive(&mut mp, &nt, false), AddResult::Admitted));
+                assert_eq!(class_counts(&mp), [1 - n, 3 + n, 2, 2]);
+                check_invariant(&mp);
+            }
+        }
+    }
+
+    /// AC2: with no non-own entry left, an ordinary non-own arrival draws the
+    /// own Deferred entries before any own ordinary one, and joins the draw.
+    #[test]
+    fn an_ordinary_arrival_meets_own_deferred_before_own_ordinary() {
+        let (mut admitted, mut refused) = (false, false);
+        for seed in 0..64u64 {
+            let mut mp = TestMempool::new_for_test(seed, 42);
+            for i in 0..TEST_MAX_ENTRIES as u64 {
+                let nt = sample_node_transfer(0, 42, 100 + i);
+                add_flagged(&mut mp, &nt, 5, i < 2, false, false);
+            }
+            let nt = sample_node_transfer(0, 3, 9000);
+            match arrive(&mut mp, &nt, false) {
+                AddResult::Admitted => {
+                    admitted = true;
+                    assert_eq!(class_counts(&mp), [0, 1, 1, 6]);
+                }
+                AddResult::Rejected => {
+                    refused = true;
+                    assert_eq!(class_counts(&mp), [0, 0, 2, 6]);
+                }
+            }
+        }
+        assert!(
+            admitted && refused,
+            "the arrival takes part in the own-class draws"
+        );
+    }
+
+    /// AC3: a non-own Deferred arrival never displaces an ordinary or own
+    /// entry; with no non-own Deferred entry it is refused without a draw.
+    #[test]
+    fn a_deferred_arrival_without_non_own_deferred_is_refused() {
+        for seed in 0..64u64 {
+            let mut mp = TestMempool::new_for_test(seed, 42);
+            for i in 0..TEST_MAX_ENTRIES as u64 {
+                let initializer = if i % 2 == 0 { 2 } else { 42 };
+                let nt = sample_node_transfer(0, initializer, 100 + i);
+                add_flagged(&mut mp, &nt, 5, i % 4 == 1, false, false);
+            }
+            assert_eq!(class_counts(&mp)[0], 0);
+            let before = pool(&mp);
+            let junk = sample_node_transfer(0, 3, 9000);
+            assert!(matches!(arrive(&mut mp, &junk, true), AddResult::Rejected));
+            assert_eq!(pool(&mp), before, "nothing evicted");
+            // No draw was spent: the stream matches an untouched twin's.
+            let mut twin = TestMempool::new_for_test(seed, 42);
+            assert_eq!(mp.prng.next_u64(), twin.prng.next_u64());
+        }
+    }
+
+    /// AC3, by bytes: a byte-full pool with free slots and no non-own
+    /// Deferred entry refuses a Deferred arrival and stays as it was.
+    #[test]
+    fn a_deferred_arrival_into_a_byte_full_pool_is_refused() {
+        const BYTES: usize = MAX_BLOCK_SIZE;
+        let mut mp: Mempool<BYTES, 64> = Mempool::new_for_test(0x78, 42);
+        for i in 0..(BYTES / NODE_TRANSFER_SIZE) as u64 {
+            let nt = sample_node_transfer(0, 2, 100 + i);
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, 5, false, false, false),
+                AddResult::Admitted
+            ));
+        }
+        let (count, bytes) = (mp.entry_count(), mp.byte_usage());
+        assert!((count as usize) < 64, "slots are free; bytes are not");
+        let junk = sample_node_transfer(0, 3, 9000);
+        let tx = TransactionView::from_bytes(junk.as_bytes()).unwrap();
+        assert!(matches!(
+            mp.try_add(tx, 5, true, false, false),
+            AddResult::Rejected
+        ));
+        assert_eq!((mp.entry_count(), mp.byte_usage()), (count, bytes));
+        // No draw was spent (AC3): the stream matches an untouched twin's.
+        let mut twin: Mempool<BYTES, 64> = Mempool::new_for_test(0x78, 42);
+        assert_eq!(mp.prng.next_u64(), twin.prng.next_u64());
+    }
+
+    /// AC3: a non-own Deferred arrival draws among the non-own Deferred
+    /// entries and itself only — refused for some seed, admitted for another.
+    #[test]
+    fn a_deferred_arrival_draws_only_among_non_own_deferred() {
+        let (mut admitted, mut refused) = (false, false);
+        for seed in 0..64u64 {
+            let mut mp = two_per_class(seed);
+            let junk = sample_node_transfer(0, 3, 9000);
+            match arrive(&mut mp, &junk, true) {
+                AddResult::Admitted => admitted = true,
+                AddResult::Rejected => refused = true,
+            }
+            assert_eq!(
+                class_counts(&mp),
+                [2, 2, 2, 2],
+                "an ND entry for another at most"
+            );
+            check_invariant(&mp);
+        }
+        assert!(admitted && refused);
+    }
+
+    /// AC4: an own arrival, Deferred or not, is always admitted and drains
+    /// the classes in order, never drawing itself.
+    #[test]
+    fn an_own_arrival_drains_the_classes_in_order() {
+        for seed in 0..32u64 {
+            // Ordinary own arrivals: ND, then NO, then OD, then OO.
+            let mut mp = two_per_class(seed);
+            let expected = [
+                [1, 2, 2, 3],
+                [0, 2, 2, 4],
+                [0, 1, 2, 5],
+                [0, 0, 2, 6],
+                [0, 0, 1, 7],
+                [0, 0, 0, 8],
+                [0, 0, 0, 8],
+            ];
+            for (n, counts) in expected.iter().enumerate() {
+                let nt = sample_node_transfer(0, 42, 9000 + n as u64);
+                assert!(matches!(arrive(&mut mp, &nt, false), AddResult::Admitted));
+                assert_eq!(&class_counts(&mp), counts, "seed {seed}, arrival {n}");
+            }
+            // Deferred own arrivals: ND, then NO, then OD. Each arrival
+            // refills OD, so in this slot-limited pool OO is never reached;
+            // the byte-limited test below crosses into OO.
+            let mut mp = two_per_class(seed);
+            let expected = [
+                [1, 2, 3, 2],
+                [0, 2, 4, 2],
+                [0, 1, 5, 2],
+                [0, 0, 6, 2],
+                [0, 0, 6, 2],
+            ];
+            for (n, counts) in expected.iter().enumerate() {
+                let nt = sample_node_transfer(0, 42, 9000 + n as u64);
+                assert!(matches!(arrive(&mut mp, &nt, true), AddResult::Admitted));
+                assert_eq!(&class_counts(&mp), counts, "seed {seed}, arrival {n}");
+            }
+            check_invariant(&mp);
+        }
+    }
+
+    /// AC4, by bytes: an own arrival that needs several evictions takes them
+    /// in class order — no entry of a later class goes while one of an
+    /// earlier class is left.
+    #[test]
+    fn a_large_own_arrival_evicts_across_classes_in_order() {
+        const BYTES: usize = MAX_BLOCK_SIZE;
+        let fit = BYTES / NODE_TRANSFER_SIZE;
+        let mut big = ComplexTransaction::new(0);
+        assert!(
+            big.add_balance_input(0, 42, 1_000_000, 0, &[0; SIGNATURE_SIZE])
+                .is_ok()
+        );
+        for receiver in 0..40 {
+            assert!(big.add_balance_output(receiver, 1).is_ok());
+        }
+        for seed in 0..32u64 {
+            let mut mp: Mempool<BYTES, 64> = Mempool::new_for_test(seed, 42);
+            for i in 0..fit as u64 {
+                // Two entries each of ND, NO and OD, then own ordinary ones.
+                let (initializer, deferred) = match i {
+                    0 | 1 => (1, true),
+                    2 | 3 => (2, false),
+                    4 | 5 => (42, true),
+                    _ => (42, false),
+                };
+                let nt = sample_node_transfer(0, initializer, 100 + i);
+                let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+                assert!(matches!(
+                    mp.try_add(tx, 5, deferred, false, false),
+                    AddResult::Admitted
+                ));
+            }
+            let tx = TransactionView::from_bytes(big.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, 5, false, false, false),
+                AddResult::Admitted
+            ));
+            let evicted = fit + 1 - mp.entry_count() as usize;
+            assert!(evicted >= 3, "the arrival crosses at least one class");
+            let mut want = [2, 2, 2, fit - 6];
+            let mut rest = evicted;
+            for class in want.iter_mut() {
+                let take = rest.min(*class);
+                *class -= take;
+                rest -= take;
+            }
+            want[3] += 1; // the arrival: own ordinary
+            assert_eq!(class_counts(&mp), want, "seed {seed}");
+        }
+    }
+
+    /// The ratified rationale: a flood of free Deferred junk never reduces
+    /// the ordinary entries, and an ordinary arrival still gets in.
+    #[test]
+    fn a_junk_flood_never_displaces_an_ordinary_entry() {
+        let mut mp = TestMempool::new_for_test(0x78, 42);
+        for i in 0..4u64 {
+            add_flagged(
+                &mut mp,
+                &sample_node_transfer(0, 2, 100 + i),
+                5,
+                false,
+                false,
+                false,
+            );
+        }
+        for i in 0..200u64 {
+            let junk = sample_node_transfer(0, 3, 10_000 + i);
+            let _ = arrive(&mut mp, &junk, true);
+            assert_eq!(class_counts(&mp)[1], 4, "flood arrival {i}");
+            check_invariant(&mp);
+        }
+        assert_eq!(class_counts(&mp), [4, 4, 0, 0]);
+        let real = sample_node_transfer(0, 2, 99_999);
+        assert!(matches!(arrive(&mut mp, &real, false), AddResult::Admitted));
+        assert_eq!(class_counts(&mp), [3, 5, 0, 0]);
+    }
+
+    /// AC6 (FR63, DEC-090): the same seed and calls, all four arrival kinds,
+    /// give the same pool on two instances.
+    #[test]
+    fn class_eviction_is_deterministic() {
+        let run = |seed: u64| {
+            let mut mp = two_per_class(seed);
+            for i in 0..24u64 {
+                let initializer = if i % 3 == 0 { 42 } else { 3 + i as u32 };
+                let nt = sample_node_transfer(0, initializer, 50_000 + i);
+                let _ = arrive(&mut mp, &nt, i % 2 == 0);
+            }
+            pool(&mp)
+        };
+        assert_eq!(run(0xBEEF), run(0xBEEF));
+        assert_ne!(run(0xBEEF), run(0xF00D), "different seeds draw differently");
+    }
+
+    /// A big complex transaction: one balance input by `initializer`, then
+    /// `outputs` balance outputs to nodes 0.. (never the local node #42).
+    fn big_complex(initializer: u32, outputs: u32, salt: u64) -> ComplexTransaction {
+        let mut cx = ComplexTransaction::new(0);
+        assert!(
+            cx.add_balance_input(0, initializer, 1_000_000 + salt, 0, &[0; SIGNATURE_SIZE])
+                .is_ok()
+        );
+        for receiver in 0..outputs {
+            assert!(cx.add_balance_output(receiver, 1).is_ok());
+        }
+        cx
+    }
+
+    /// A byte-full pool of transfers: `classes[k]` entries of class `k`
+    /// (ND, NO, OD, OO) first, then non-own ordinary ones.
+    fn byte_full(seed: u64, classes: [usize; 4]) -> Mempool<MAX_BLOCK_SIZE, 64> {
+        let mut mp: Mempool<MAX_BLOCK_SIZE, 64> = Mempool::new_for_test(seed, 42);
+        let fit = MAX_BLOCK_SIZE / NODE_TRANSFER_SIZE;
+        let mut kinds = STAGES
+            .iter()
+            .zip(classes)
+            .flat_map(|(&(own, deferred), n)| core::iter::repeat_n((own, deferred), n));
+        for i in 0..fit as u64 {
+            let (own, deferred) = kinds.next().unwrap_or((false, false));
+            let nt = sample_node_transfer(0, if own { 42 } else { 2 }, 100 + i);
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, 5, deferred, false, false),
+                AddResult::Admitted
+            ));
+        }
+        mp
+    }
+
+    /// DEC-394: a non-own Deferred arrival that needs more bytes than the
+    /// non-own Deferred entries hold evicts them as it goes and is refused;
+    /// the evictions stand, and no other class is touched.
+    #[test]
+    fn a_refused_deferred_arrival_keeps_its_evictions() {
+        let junk = big_complex(3, 40, 0);
+        let mut emptied = false;
+        for seed in 0..64u64 {
+            let mut mp = byte_full(seed, [2, 0, 0, 0]);
+            let before = class_counts(&mp);
+            let tx = TransactionView::from_bytes(junk.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, 5, true, false, false),
+                AddResult::Rejected
+            ));
+            let after = class_counts(&mp);
+            assert_eq!(after[1..], before[1..], "only non-own Deferred entries go");
+            emptied |= after[0] == 0;
+            check_invariant(&mp);
+        }
+        assert!(
+            emptied,
+            "for some seed every non-own Deferred entry went first"
+        );
+    }
+
+    /// DEC-082 / DEC-394: an ordinary non-own arrival that evicts the
+    /// non-own Deferred entries and is then drawn in a later class is
+    /// refused with those evictions standing.
+    #[test]
+    fn an_ordinary_arrival_drawn_later_keeps_its_evictions() {
+        let arrival = big_complex(3, 40, 1);
+        let mut drawn_after_nd = false;
+        for seed in 0..64u64 {
+            let mut mp = byte_full(seed, [1, 0, 0, 0]);
+            let tx = TransactionView::from_bytes(arrival.as_bytes()).unwrap();
+            if matches!(mp.try_add(tx, 5, false, false, false), AddResult::Rejected) {
+                drawn_after_nd |= class_counts(&mp)[0] == 0;
+            }
+        }
+        assert!(drawn_after_nd);
+    }
+
+    /// AC4 by bytes for an own Deferred arrival: one arrival needing several
+    /// evictions takes them in class order and is admitted.
+    #[test]
+    fn a_large_own_deferred_arrival_evicts_across_classes_in_order() {
+        let own = big_complex(42, 40, 2); // own by its balance input (DEC-395)
+        let fit = MAX_BLOCK_SIZE / NODE_TRANSFER_SIZE;
+        for seed in 0..32u64 {
+            let mut mp = byte_full(seed, [1, 1, 1, fit - 3]);
+            let tx = TransactionView::from_bytes(own.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, 5, true, false, false),
+                AddResult::Admitted
+            ));
+            let evicted = fit + 1 - mp.entry_count() as usize;
+            assert!(evicted >= 4, "the arrival reaches own ordinary entries");
+            let mut want = [1, 1, 1, fit - 3];
+            let mut rest = evicted;
+            for class in want.iter_mut() {
+                let take = rest.min(*class);
+                *class -= take;
+                rest -= take;
+            }
+            want[2] += 1; // the arrival: own Deferred
+            assert_eq!(class_counts(&mp), want, "seed {seed}");
+        }
+    }
+
+    /// DEC-395: a Deferred arrival is own only by a signer relation — a
+    /// balance output to the local node makes it non-own, so it displaces
+    /// only non-own Deferred entries; FR15's promotion restores the full
+    /// class.
+    #[test]
+    fn a_deferred_arrival_is_own_only_by_a_signer_relation() {
+        let mut paid = ComplexTransaction::new(0);
+        assert!(paid.add_utxo_input(7, 0, 50, &[0; SIGNATURE_SIZE]).is_ok());
+        assert!(paid.add_balance_output(42, 50).is_ok());
+        let view = TransactionView::from_bytes(paid.as_bytes()).unwrap();
+        assert!(is_own_transaction(&view, 42, true));
+        assert!(!is_own_transaction(&view, 42, false));
+        // Into a full pool without non-own Deferred entries it is refused.
+        let mut mp = TestMempool::new_for_test(0x95, 42);
+        for (i, (initializer, deferred)) in [(2, false); 4]
+            .into_iter()
+            .chain([(42, true); 2])
+            .chain([(42, false); 2])
+            .enumerate()
+        {
+            let nt = sample_node_transfer(0, initializer, 100 + i as u64);
+            add_flagged(&mut mp, &nt, 5, deferred, false, false);
+        }
+        assert_eq!(class_counts(&mp), [0, 4, 2, 2]);
+        let tx = TransactionView::from_bytes(paid.as_bytes()).unwrap();
+        assert!(matches!(
+            mp.try_add(tx, 5, true, false, false),
+            AddResult::Rejected
+        ));
+        // Admitted with room, it is stored non-own; promotion makes it own.
+        let mut mp = TestMempool::new_for_test(0x95, 42);
+        let tx = TransactionView::from_bytes(paid.as_bytes()).unwrap();
+        assert!(matches!(
+            mp.try_add(tx, 5, true, false, false),
+            AddResult::Admitted
+        ));
+        assert_eq!(class_counts(&mp), [1, 0, 0, 0]);
+        mp.settle_deferred(0, false, false);
+        assert_eq!(
+            class_counts(&mp),
+            [1, 0, 0, 0],
+            "still Deferred: still non-own"
+        );
+        mp.settle_deferred(0, true, false);
+        assert_eq!(
+            class_counts(&mp),
+            [0, 0, 0, 1],
+            "promoted: the full DEC-081 class"
+        );
+        // An ordinary arrival keeps the receiver relation (DEC-081).
+        let mut mp = TestMempool::new_for_test(0x95, 42);
+        let tx = TransactionView::from_bytes(paid.as_bytes()).unwrap();
+        assert!(matches!(
+            mp.try_add(tx, 5, false, false, false),
+            AddResult::Admitted
+        ));
+        assert_eq!(class_counts(&mp), [0, 0, 0, 1]);
     }
 }
