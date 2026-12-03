@@ -1352,10 +1352,10 @@ mod tests {
         assert!(mp.contains(&arriving_hash));
     }
 
-    // Sized for the reference block (ten 193 B registrations fill 2016 B under
+    // Sized for the reference block (ten 193 B registrations fill 2015 B under
     // Schnorr; eight 225 B / seven 273 B under BLS); a larger tier's minimum
     // buffer would need a different fill.
-    #[cfg(feature = "block-size-2016")]
+    #[cfg(feature = "block-size-2015")]
     #[test]
     fn try_add_at_buffer_full_triggers_case_1_eviction() {
         // Use the minimum compile-time-supported capacity and enough slots so

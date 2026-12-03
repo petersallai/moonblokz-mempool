@@ -9,12 +9,12 @@ keywords = ["embedded", "no-std", "blockchain", "moonblokz", "mempool"]
 categories = ["embedded", "no-std"]
 
 [features]
-default = ["schnorr", "block-size-2016"]
+default = ["schnorr", "block-size-2015"]
 # The crypto backend is the binary's choice, forwarded like the block-size tier.
 schnorr = ["moonblokz-chain-types/schnorr"]
 bls-min-sig = ["moonblokz-chain-types/bls-min-sig"]
 bls-min-pk = ["moonblokz-chain-types/bls-min-pk"]
-block-size-2016 = ["moonblokz-chain-types/block-size-2016"]
+block-size-2015 = ["moonblokz-chain-types/block-size-2015"]
 block-size-65536 = ["moonblokz-chain-types/block-size-65536"]
 introspection = []
 
