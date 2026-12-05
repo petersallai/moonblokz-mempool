@@ -730,6 +730,49 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         }
     }
 
+    /// The first non-Deferred entry ranked strictly after the entry at
+    /// `cursor` in the FR45 priority order ([`Self::top_n_for_exchange`]'s),
+    /// the top one when `cursor` is `None`: its slot, its transaction and its
+    /// stored fee. The blockchain's FR45 greedy fill (Story 8.3) walks the
+    /// order with it, resuming after a dry-run that took `&mut` access and may
+    /// have marked the cursor's entry Deferred — the order reads the entry's
+    /// stored fields, which a mark does not change, and slots are stable while
+    /// nothing is removed. One O(`MAX_ENTRIES`) scan per call (DEC-368).
+    pub fn top_after(&self, cursor: Option<usize>) -> Option<(usize, TransactionView<'_>, u64)> {
+        let slot = self.next_ranked_after(cursor)?;
+        let entry = self.index[slot].as_ref()?;
+        TransactionView::from_bytes(entry_bytes(self, entry))
+            .map(|tx| (slot, tx, entry.transaction_fee))
+    }
+
+    /// The slot of the best non-Deferred, parsable entry ranked strictly after
+    /// the entry at `last` (the top one for `None`): the one scan behind
+    /// [`TopNIter`] and [`Self::top_after`].
+    fn next_ranked_after(&self, last: Option<usize>) -> Option<usize> {
+        let mut best_slot: Option<usize> = None;
+        for slot in 0..MAX_ENTRIES {
+            let Some(entry) = self.index[slot].as_ref() else {
+                continue;
+            };
+            if entry.is_deferred {
+                continue;
+            }
+            if TransactionView::from_bytes(entry_bytes(self, entry)).is_none() {
+                continue;
+            }
+            // Only the entries ranked after `last` remain.
+            if let Some(last) = last
+                && !ranks_before(self, last, slot)
+            {
+                continue;
+            }
+            if best_slot.is_none_or(|best| ranks_before(self, slot, best)) {
+                best_slot = Some(slot);
+            }
+        }
+        best_slot
+    }
+
     /// Internal: compacts `compact_buffer` and `index` so occupied entries
     /// form a contiguous prefix from offset 0 to `byte_usage`. Called after
     /// every removal batch (`remove_where`, an FR33 eviction).
@@ -845,31 +888,7 @@ impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
             return None;
         }
         let mempool = self.mempool;
-        let mut best_slot: Option<usize> = None;
-
-        for slot in 0..MAX_ENTRIES {
-            let Some(entry) = mempool.index[slot].as_ref() else {
-                continue;
-            };
-            if entry.is_deferred {
-                continue;
-            }
-            let tx_bytes = entry_bytes(mempool, entry);
-            if TransactionView::from_bytes(tx_bytes).is_none() {
-                continue;
-            }
-            // Only the entries ranked after the one yielded last remain.
-            if let Some(last) = self.last
-                && !ranks_before(mempool, last, slot)
-            {
-                continue;
-            }
-            if best_slot.is_none_or(|best| ranks_before(mempool, slot, best)) {
-                best_slot = Some(slot);
-            }
-        }
-
-        let slot = best_slot?;
+        let slot = mempool.next_ranked_after(self.last)?;
         self.last = Some(slot);
         self.remaining -= 1;
 
@@ -2460,6 +2479,48 @@ mod tests {
         for (k, (tx, _)) in mp.top_n_for_exchange(10).enumerate() {
             assert_eq!(slot_of(tx.as_bytes()), full[k], "a prefix");
         }
+    }
+
+    /// Story 8.3: `top_after` walks the order `top_n_for_exchange` yields, and
+    /// resumes after a cursor whose entry was marked Deferred meanwhile (the
+    /// FR45 fill defers a candidate its dry-run refuses, DEC-382).
+    #[test]
+    fn top_after_walks_the_priority_order_and_resumes_past_a_deferred_cursor() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        for (i, fee) in [5u32, 9, 9, 2, 7].into_iter().enumerate() {
+            let nt = sample_node_transfer_with_fee(0, 1 + i as u32, 1_000 + i as u64, fee);
+            let tx = TransactionView::from_bytes(nt.as_bytes()).unwrap();
+            assert!(matches!(
+                mp.try_add(tx, u64::from(fee), false, false, false),
+                AddResult::Admitted
+            ));
+        }
+        let mut expected = [[0u8; NODE_TRANSFER_SIZE]; 5];
+        for (k, (tx, _)) in mp.top_n_for_exchange(5).enumerate() {
+            expected[k].copy_from_slice(tx.as_bytes());
+        }
+        let mut cursor = None;
+        for (k, bytes) in expected.iter().enumerate() {
+            let (slot, tx, fee) = mp.top_after(cursor).expect("an entry ranks next");
+            assert_eq!(tx.as_bytes(), &bytes[..], "step {k}");
+            assert_eq!(fee, test_fee(&tx));
+            cursor = Some(slot);
+            // Deferring the cursor's entry moves nothing in the order.
+            if k == 1 {
+                assert_eq!(mp.defer_where(|entry| entry.as_bytes() == &bytes[..]), 1);
+            }
+        }
+        assert!(mp.top_after(cursor).is_none(), "the walk ends");
+        // A new walk skips the Deferred entry.
+        let (_, first, _) = mp.top_after(None).expect("top");
+        assert_eq!(first.as_bytes(), &expected[0][..]);
+        let (slot, _, _) = mp.top_after(None).unwrap();
+        let (_, second, _) = mp.top_after(Some(slot)).expect("next");
+        assert_eq!(
+            second.as_bytes(),
+            &expected[2][..],
+            "the Deferred entry is skipped"
+        );
     }
 
     // ============ Story 7.5 tests ============
