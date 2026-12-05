@@ -732,17 +732,16 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
 
     /// The first non-Deferred entry ranked strictly after the entry at
     /// `cursor` in the FR45 priority order ([`Self::top_n_for_exchange`]'s),
-    /// the top one when `cursor` is `None`: its slot, its transaction and its
-    /// stored fee. The blockchain's FR45 greedy fill (Story 8.3) walks the
+    /// the top one when `cursor` is `None`: its slot and its transaction
+    /// (`None` too for a cursor that names no slot). The blockchain's FR45 greedy fill (Story 8.3) walks the
     /// order with it, resuming after a dry-run that took `&mut` access and may
     /// have marked the cursor's entry Deferred — the order reads the entry's
     /// stored fields, which a mark does not change, and slots are stable while
     /// nothing is removed. One O(`MAX_ENTRIES`) scan per call (DEC-368).
-    pub fn top_after(&self, cursor: Option<usize>) -> Option<(usize, TransactionView<'_>, u64)> {
+    pub fn top_after(&self, cursor: Option<usize>) -> Option<(usize, TransactionView<'_>)> {
         let slot = self.next_ranked_after(cursor)?;
         let entry = self.index[slot].as_ref()?;
-        TransactionView::from_bytes(entry_bytes(self, entry))
-            .map(|tx| (slot, tx, entry.transaction_fee))
+        TransactionView::from_bytes(entry_bytes(self, entry)).map(|tx| (slot, tx))
     }
 
     /// The slot of the best non-Deferred, parsable entry ranked strictly after
@@ -907,8 +906,9 @@ fn ranks_before<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize>(
     slot: usize,
     other: usize,
 ) -> bool {
-    let (Some(entry), Some(other_entry)) =
-        (mempool.index[slot].as_ref(), mempool.index[other].as_ref())
+    // `get`: `slot` may be a caller's cursor (`top_after`), never a panic.
+    let (Some(Some(entry)), Some(Some(other_entry))) =
+        (mempool.index.get(slot), mempool.index.get(other))
     else {
         return false;
     };
@@ -2501,9 +2501,8 @@ mod tests {
         }
         let mut cursor = None;
         for (k, bytes) in expected.iter().enumerate() {
-            let (slot, tx, fee) = mp.top_after(cursor).expect("an entry ranks next");
+            let (slot, tx) = mp.top_after(cursor).expect("an entry ranks next");
             assert_eq!(tx.as_bytes(), &bytes[..], "step {k}");
-            assert_eq!(fee, test_fee(&tx));
             cursor = Some(slot);
             // Deferring the cursor's entry moves nothing in the order.
             if k == 1 {
@@ -2512,15 +2511,17 @@ mod tests {
         }
         assert!(mp.top_after(cursor).is_none(), "the walk ends");
         // A new walk skips the Deferred entry.
-        let (_, first, _) = mp.top_after(None).expect("top");
+        let (_, first) = mp.top_after(None).expect("top");
         assert_eq!(first.as_bytes(), &expected[0][..]);
-        let (slot, _, _) = mp.top_after(None).unwrap();
-        let (_, second, _) = mp.top_after(Some(slot)).expect("next");
+        let (slot, _) = mp.top_after(None).unwrap();
+        let (_, second) = mp.top_after(Some(slot)).expect("next");
         assert_eq!(
             second.as_bytes(),
             &expected[2][..],
             "the Deferred entry is skipped"
         );
+        // A cursor naming no slot ends the walk; it does not panic.
+        assert!(mp.top_after(Some(usize::MAX)).is_none());
     }
 
     // ============ Story 7.5 tests ============
