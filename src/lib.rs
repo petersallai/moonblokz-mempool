@@ -744,6 +744,14 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         TransactionView::from_bytes(entry_bytes(self, entry)).map(|tx| (slot, tx))
     }
 
+    /// The `hash_crc32` of the entry at `slot` (a slot [`Self::top_after`]
+    /// returned): the IEEE CRC32 of its canonical transaction hash, the item
+    /// the blockchain's FR46 replenishment snapshot lists (DEC-461). `None`
+    /// for an empty slot.
+    pub fn hash_crc32_at(&self, slot: usize) -> Option<u32> {
+        self.index.get(slot)?.as_ref().map(|entry| entry.hash_crc32)
+    }
+
     /// The slot of the best non-Deferred, parsable entry ranked strictly after
     /// the entry at `last` (the top one for `None`): the one scan behind
     /// [`TopNIter`] and [`Self::top_after`].
@@ -1740,6 +1748,26 @@ mod tests {
         assert!(utxo_only.add_utxo_output(&address, 50).is_ok());
         let tx = TransactionView::from_bytes(utxo_only.as_bytes()).unwrap();
         assert!(!is_own_transaction(&tx, OWN_NODE_ID, true));
+    }
+
+    /// DEC-461: `hash_crc32_at` reads the slot `top_after` names — the CRC32
+    /// of the transaction hash — and nothing for an empty slot.
+    #[test]
+    fn hash_crc32_at_reads_the_ranked_slot() {
+        let mut mempool = TestMempool::new_for_test(0x1234, 42);
+        let nt = sample_node_transfer_with_anchor(11, 22, 42, 100);
+        assert!(matches!(
+            try_add_test_tx(
+                &mut mempool,
+                TransactionView::from_bytes(nt.as_bytes()).unwrap(),
+                false
+            ),
+            AddResult::Admitted
+        ));
+        let (slot, tx) = mempool.top_after(None).expect("one entry");
+        assert_eq!(mempool.hash_crc32_at(slot), Some(crc32_ieee(&tx.hash())));
+        assert_eq!(mempool.hash_crc32_at(slot + 1), None);
+        assert_eq!(mempool.hash_crc32_at(usize::MAX), None);
     }
 
     #[test]
