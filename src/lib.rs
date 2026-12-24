@@ -648,17 +648,23 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         }
     }
 
-    /// FR13's choice (DEC-376): among the ordinary entries `qualifies`
-    /// accepts — it receives each transaction and its stored fee — the own
-    /// ones when any qualifies, else all of them. `draw` is called only when
-    /// one qualifies; the pick is `draw() % count`, in slot order. The
-    /// qualification rule is the blockchain's; this crate holds only the
+    /// The random choice of FR13 (DEC-376) and FR43 (DEC-603): among the
+    /// ordinary entries `qualifies` accepts — it receives each transaction,
+    /// its stored fee and its stored `hash_crc32` — the own ones when
+    /// `prefer_own` is set and any qualifies (FR13), else all of them. `draw`
+    /// is called only when one qualifies; the pick is `draw() % count`, in slot
+    /// order. The qualification rule is the blockchain's; this crate holds only the
     /// ownership it already ranks by (FR33, FR45). `qualifies` must be pure:
     /// it is asked twice per entry (counting, then picking), and an answer
     /// that changed between the two could leave the drawn pick unmatched.
-    pub fn choose_eligible<Q, D>(&self, mut qualifies: Q, draw: D) -> Option<TransactionView<'_>>
+    pub fn choose_eligible<Q, D>(
+        &self,
+        prefer_own: bool,
+        mut qualifies: Q,
+        draw: D,
+    ) -> Option<TransactionView<'_>>
     where
-        Q: FnMut(&TransactionView<'_>, u64) -> bool,
+        Q: FnMut(&TransactionView<'_>, u64, u32) -> bool,
         D: FnOnce() -> u64,
     {
         let candidates = |own_only: bool| {
@@ -667,27 +673,49 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
                 .flatten()
                 .filter(move |entry| !entry.is_deferred && (!own_only || entry.is_own))
                 .filter_map(|entry| {
-                    TransactionView::from_bytes(entry_bytes(self, entry))
-                        .map(|tx| (tx, entry.transaction_fee, entry.is_own))
+                    TransactionView::from_bytes(entry_bytes(self, entry)).map(|tx| (tx, entry))
                 })
         };
         let (mut all, mut own) = (0usize, 0usize);
-        for (tx, fee, is_own) in candidates(false) {
-            if qualifies(&tx, fee) {
+        for (tx, entry) in candidates(false) {
+            if qualifies(&tx, entry.transaction_fee, entry.hash_crc32) {
                 all += 1;
-                own += usize::from(is_own);
+                own += usize::from(entry.is_own);
             }
         }
         if all == 0 {
             return None;
         }
-        let own_only = own > 0;
+        let own_only = prefer_own && own > 0;
         let count = if own_only { own } else { all };
         let pick = (draw() % count as u64) as usize;
         candidates(own_only)
-            .filter(|(tx, fee, _)| qualifies(tx, *fee))
+            .filter(|(tx, entry)| qualifies(tx, entry.transaction_fee, entry.hash_crc32))
             .nth(pick)
-            .map(|(tx, _, _)| tx)
+            .map(|(tx, _)| tx)
+    }
+
+    /// The stored fee and the length of the entry with the lowest
+    /// fee-per-byte among those whose stored `hash_crc32` `pred` accepts,
+    /// Deferred ones included: the floor of FR43's preference, the entries a
+    /// requester's snapshot names. `None` when `pred` accepts none.
+    pub fn lowest_fee_per_byte_where<F>(&self, mut pred: F) -> Option<(u64, usize)>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut lowest: Option<(u64, usize)> = None;
+        for entry in self.index.iter().flatten() {
+            if !pred(entry.hash_crc32) {
+                continue;
+            }
+            let (fee, len) = (entry.transaction_fee, entry.length as usize);
+            if lowest.is_none_or(|(low_fee, low_len)| {
+                u128::from(fee) * (low_len as u128) < u128::from(low_fee) * (len as u128)
+            }) {
+                lowest = Some((fee, len));
+            }
+        }
+        lowest
     }
 
     /// Yields borrowed `TransactionView<'_>`s for all currently-eligible
@@ -713,26 +741,11 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
         }
     }
 
-    /// Yields up to `n` borrowed transactions plus their already-resolved
-    /// transaction fees in the deterministic FR45 / FR43 mempool priority
-    /// order: fee-per-byte descending, own before other only among equal
-    /// fee-per-byte candidates, ascending `hash_crc32`, then lexicographic
-    /// transaction bytes.
-    ///
-    /// The fee is supplied at admission time and stored in `IndexEntry` so
-    /// UTXO-backed complex fees do not need to be recomputed while selecting
-    /// block/exchange candidates.
-    pub fn top_n_for_exchange(&self, n: usize) -> TopNIter<'_, COMPACT_BYTES, MAX_ENTRIES> {
-        TopNIter {
-            mempool: self,
-            remaining: n,
-            last: None,
-        }
-    }
-
     /// The first non-Deferred entry ranked strictly after the entry at
-    /// `cursor` in the FR45 priority order ([`Self::top_n_for_exchange`]'s),
-    /// the top one when `cursor` is `None`: its slot and its transaction
+    /// `cursor` in the FR45 priority order — fee-per-byte descending, own
+    /// before other among equals, ascending `hash_crc32`, then the transaction
+    /// bytes; the fee is the one stored at admission —, the top one when
+    /// `cursor` is `None`: its slot and its transaction
     /// (`None` too for a cursor that names no slot). The blockchain's FR45 greedy fill (Story 8.3) walks the
     /// order with it, resuming after a dry-run that took `&mut` access and may
     /// have marked the cursor's entry Deferred — the order reads the entry's
@@ -753,8 +766,10 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
     }
 
     /// The slot of the best non-Deferred, parsable entry ranked strictly after
-    /// the entry at `last` (the top one for `None`): the one scan behind
-    /// [`TopNIter`] and [`Self::top_after`].
+    /// the entry at `last` (the top one for `None`): the scan behind
+    /// [`Self::top_after`]. [`priority_precedes`] is a strict total order — its
+    /// last key is the slot — so a walk yields every eligible entry once
+    /// (DEC-368).
     fn next_ranked_after(&self, last: Option<usize>) -> Option<usize> {
         let mut best_slot: Option<usize> = None;
         for slot in 0..MAX_ENTRIES {
@@ -872,43 +887,8 @@ impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
     }
 }
 
-/// Iterator over the top eligible mempool entries in FR45 priority order.
-///
-/// It keeps only the slot it yielded last and scans the fixed index on each
-/// `next()` for the best entry ranked strictly after it (DEC-368):
-/// [`priority_precedes`] is a strict total order — its last key is the slot —
-/// so every eligible entry is yielded once, in order, for any `MAX_ENTRIES`.
-/// No allocation and no temporary sorted array on RAM-constrained targets.
-pub struct TopNIter<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> {
-    mempool: &'a Mempool<COMPACT_BYTES, MAX_ENTRIES>,
-    remaining: usize,
-    last: Option<usize>,
-}
-
-impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
-    for TopNIter<'a, COMPACT_BYTES, MAX_ENTRIES>
-{
-    type Item = (TransactionView<'a>, u64);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let mempool = self.mempool;
-        let slot = mempool.next_ranked_after(self.last)?;
-        self.last = Some(slot);
-        self.remaining -= 1;
-
-        let entry = mempool.index[slot]
-            .as_ref()
-            .expect("selected top slot must stay occupied");
-        TransactionView::from_bytes(entry_bytes(mempool, entry))
-            .map(|tx| (tx, entry.transaction_fee))
-    }
-}
-
 /// Whether the entry at `slot` precedes the one at `other` in the FR45
-/// priority order. Both slots are occupied: the iterator borrows the mempool.
+/// priority order. Both slots are occupied: the walk borrows the mempool.
 fn ranks_before<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize>(
     mempool: &Mempool<COMPACT_BYTES, MAX_ENTRIES>,
     slot: usize,
@@ -1788,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn try_add_records_supplied_transaction_fee_and_top_n_returns_it() {
+    fn try_add_records_supplied_transaction_fee_and_top_after_ranks_it() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let nt = sample_node_transfer_with_fee(0, 5, 100, 1);
         assert!(matches!(
@@ -1805,7 +1785,7 @@ mod tests {
         let entry = mp.index.iter().find_map(|entry| entry.as_ref()).unwrap();
         assert_eq!(entry.transaction_fee, 77);
 
-        let (tx, fee) = mp.top_n_for_exchange(1).next().unwrap();
+        let (tx, fee) = ranked(&mp).next().unwrap();
         assert_eq!(tx.as_bytes(), nt.as_bytes());
         assert_eq!(fee, 77);
     }
@@ -1889,8 +1869,20 @@ mod tests {
         assert_eq!(amounts, [100, 200]);
     }
 
+    /// The FR45 priority order as `top_after` walks it, with the stored fees.
+    fn ranked<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize>(
+        mp: &Mempool<COMPACT_BYTES, MAX_ENTRIES>,
+    ) -> impl Iterator<Item = (TransactionView<'_>, u64)> {
+        let mut cursor = None;
+        core::iter::from_fn(move || {
+            let (slot, tx) = mp.top_after(cursor)?;
+            cursor = Some(slot);
+            Some((tx, mp.index[slot].expect("a ranked slot").transaction_fee))
+        })
+    }
+
     #[test]
-    fn top_n_for_exchange_no_alloc_no_mutation() {
+    fn top_after_no_alloc_no_mutation() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let nt = sample_node_transfer(1, 1, 100);
         for _ in 0..5 {
@@ -1898,18 +1890,18 @@ mod tests {
             try_add_test_tx(&mut mp, tx, false);
         }
         let before = mp.entry_count();
-        let yielded: usize = mp.top_n_for_exchange(3).count();
-        assert!(yielded <= 3);
-        assert_eq!(mp.entry_count(), before, "iterator must not mutate state");
+        let yielded: usize = ranked(&mp).count();
+        assert_eq!(yielded, 5);
+        assert_eq!(mp.entry_count(), before, "a walk must not mutate state");
     }
 
     #[test]
-    fn top_n_for_exchange_orders_by_fee_per_byte() {
+    fn top_after_orders_by_fee_per_byte() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let higher_rate = sample_node_transfer_with_fee(1, 7, 100, 600); // 600 / 101
         let lower_rate = sample_registration_with_fee(2, 1000); // 1000 / REGISTRATION_SIZE
 
-        // Insert lower-rate first to prove the iterator is not index-order.
+        // Insert lower-rate first to prove the walk is not index-order.
         assert!(matches!(
             try_add_test_tx(
                 &mut mp,
@@ -1927,7 +1919,7 @@ mod tests {
             AddResult::Admitted
         ));
 
-        let mut top = mp.top_n_for_exchange(2);
+        let mut top = ranked(&mp);
         let (tx, fee) = top.next().unwrap();
         assert_eq!(tx.as_bytes(), higher_rate.as_bytes());
         assert_eq!(fee, 600);
@@ -1938,7 +1930,7 @@ mod tests {
     }
 
     #[test]
-    fn top_n_for_exchange_prefers_own_on_equal_fee_per_byte() {
+    fn top_after_prefers_own_on_equal_fee_per_byte() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let other = sample_node_transfer_with_fee(1, 7, 100, 5);
         let own = sample_node_transfer_with_fee(2, 42, 100, 5);
@@ -1961,7 +1953,7 @@ mod tests {
             AddResult::Admitted
         ));
 
-        let mut top = mp.top_n_for_exchange(2);
+        let mut top = ranked(&mp);
         let (tx, fee) = top.next().unwrap();
         assert_eq!(tx.as_bytes(), own.as_bytes());
         assert_eq!(fee, 5);
@@ -1971,7 +1963,7 @@ mod tests {
     }
 
     #[test]
-    fn top_n_for_exchange_uses_hash_crc32_tie_break() {
+    fn top_after_uses_hash_crc32_tie_break() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let higher_crc = sample_node_transfer_with_fee(1, 7, 100, 5);
         let lower_crc = sample_node_transfer_with_fee(2, 7, 100, 5);
@@ -1997,7 +1989,7 @@ mod tests {
         set_entry_hash_crc32(&mut mp, higher_crc.as_bytes(), 20);
         set_entry_hash_crc32(&mut mp, lower_crc.as_bytes(), 10);
 
-        let mut top = mp.top_n_for_exchange(2);
+        let mut top = ranked(&mp);
         let (tx, fee) = top.next().unwrap();
         assert_eq!(tx.as_bytes(), lower_crc.as_bytes());
         assert_eq!(fee, 5);
@@ -2007,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn top_n_for_exchange_uses_lexicographic_bytes_on_hash_crc32_tie() {
+    fn top_after_uses_lexicographic_bytes_on_hash_crc32_tie() {
         let mut mp = TestMempool::new_for_test(0x1234, 42);
         let lex_larger = sample_node_transfer_with_fee(2, 7, 100, 5);
         let lex_smaller = sample_node_transfer_with_fee(1, 7, 100, 5);
@@ -2034,7 +2026,7 @@ mod tests {
         set_entry_hash_crc32(&mut mp, lex_larger.as_bytes(), 0);
         set_entry_hash_crc32(&mut mp, lex_smaller.as_bytes(), 0);
 
-        let mut top = mp.top_n_for_exchange(2);
+        let mut top = ranked(&mp);
         let (tx, fee) = top.next().unwrap();
         assert_eq!(tx.as_bytes(), lex_smaller.as_bytes());
         assert_eq!(fee, 5);
@@ -2453,12 +2445,12 @@ mod tests {
         assert!(!mp.verified_by_hash(&second.hash()));
     }
 
-    /// DEC-368: `top_n` over more than 256 entries yields every eligible entry
+    /// DEC-368: a walk over more than 256 entries yields every eligible entry
     /// exactly once, each one ranked before the next by the full FR45 order
     /// (the old 256-bit bitmap indexed out of bounds at slot 256); Deferred
     /// entries are skipped; a shorter `n` yields a prefix.
     #[test]
-    fn top_n_covers_more_than_256_entries_in_priority_order() {
+    fn top_after_covers_more_than_256_entries_in_priority_order() {
         const MANY_BYTES: usize = if MAX_BLOCK_SIZE > 300 * NODE_TRANSFER_SIZE {
             MAX_BLOCK_SIZE
         } else {
@@ -2489,7 +2481,7 @@ mod tests {
         };
         let full: [usize; 300] = {
             let mut slots = [usize::MAX; 300];
-            for (k, (tx, _)) in mp.top_n_for_exchange(400).enumerate() {
+            for (k, (tx, _)) in ranked(&mp).enumerate() {
                 slots[k] = slot_of(tx.as_bytes());
             }
             slots
@@ -2504,12 +2496,9 @@ mod tests {
             assert!(!full[..k].contains(&full[k]), "no entry twice");
             assert!(!mp.index[full[k]].unwrap().is_deferred, "no Deferred entry");
         }
-        for (k, (tx, _)) in mp.top_n_for_exchange(10).enumerate() {
-            assert_eq!(slot_of(tx.as_bytes()), full[k], "a prefix");
-        }
     }
 
-    /// Story 8.3: `top_after` walks the order `top_n_for_exchange` yields, and
+    /// Story 8.3: `top_after` walks the FR45 priority order, and
     /// resumes after a cursor whose entry was marked Deferred meanwhile (the
     /// FR45 fill defers a candidate its dry-run refuses, DEC-382).
     #[test]
@@ -2524,9 +2513,13 @@ mod tests {
             ));
         }
         let mut expected = [[0u8; NODE_TRANSFER_SIZE]; 5];
-        for (k, (tx, _)) in mp.top_n_for_exchange(5).enumerate() {
+        for (k, (tx, _)) in ranked(&mp).enumerate() {
             expected[k].copy_from_slice(tx.as_bytes());
         }
+        assert!(
+            ranked(&mp).map(|(_, fee)| fee).eq([9, 9, 7, 5, 2]),
+            "by fee-per-byte"
+        );
         let mut cursor = None;
         for (k, bytes) in expected.iter().enumerate() {
             let (slot, tx) = mp.top_after(cursor).expect("an entry ranks next");
@@ -2567,6 +2560,10 @@ mod tests {
             mp.try_add(tx, fee, deferred, verified, scan_pending),
             AddResult::Admitted
         ));
+    }
+
+    fn entry_crc(mp: &TestMempool, bytes: &[u8]) -> u32 {
+        mp.hash_crc32_at(slot_of(mp, bytes)).expect("present")
     }
 
     fn flags_of(mp: &TestMempool, bytes: &[u8]) -> (bool, bool, bool) {
@@ -2667,7 +2664,8 @@ mod tests {
         let mut draws = 0;
         assert!(
             mp.choose_eligible(
-                |_, _| false,
+                true,
+                |_, _, _| false,
                 || {
                     draws += 1;
                     0
@@ -2690,7 +2688,7 @@ mod tests {
         };
         for (r, expected) in [(0, low), (1, high), (2, low), (5, high)] {
             let chosen = mp
-                .choose_eligible(|_, fee| fee == 9, || r)
+                .choose_eligible(true, |_, fee, _| fee == 9, || r)
                 .expect("a candidate");
             assert_eq!(chosen.as_bytes(), expected);
         }
@@ -2698,11 +2696,71 @@ mod tests {
         // An ordinary own entry qualifies: it is the only choice.
         add_flagged(&mut mp, &own, 9, false, false, false);
         for r in 0..4 {
-            let chosen = mp.choose_eligible(|_, fee| fee == 9, || r).expect("own");
+            let chosen = mp
+                .choose_eligible(true, |_, fee, _| fee == 9, || r)
+                .expect("own");
             assert_eq!(chosen.as_bytes(), own.as_bytes());
         }
+        // Without the preference (FR43, DEC-603) every one is a choice.
+        let mut seen = [false; 3];
+        for r in 0..3 {
+            let chosen = mp
+                .choose_eligible(false, |_, _, _| true, || r)
+                .expect("any");
+            for (k, tx) in [&other_a, &other_b, &own].into_iter().enumerate() {
+                seen[k] |= chosen.as_bytes() == tx.as_bytes();
+            }
+        }
+        assert_eq!(seen, [true; 3], "own and other alike");
+        // The entry's own stored CRC32 reaches the predicate, on both asks.
+        let crc = entry_crc(&mp, other_b.as_bytes());
+        for r in 0..3 {
+            let chosen = mp
+                .choose_eligible(false, |_, _, value| value == crc, || r)
+                .expect("the entry with this CRC32");
+            assert_eq!(chosen.as_bytes(), other_b.as_bytes());
+        }
         // The stored fee reaches the predicate.
-        assert!(mp.choose_eligible(|_, fee| fee == 10, || 0).is_none());
+        assert!(
+            mp.choose_eligible(true, |_, fee, _| fee == 10, || 0)
+                .is_none()
+        );
+    }
+
+    /// FR43's floor: the lowest fee-per-byte (not the lowest fee) among the
+    /// entries the predicate accepts, a Deferred one included.
+    #[test]
+    fn the_floor_is_the_lowest_ratio_among_the_accepted_entries() {
+        let mut mp = TestMempool::new_for_test(0x1234, 42);
+        assert!(mp.lowest_fee_per_byte_where(|_| true).is_none(), "empty");
+        let transfer = sample_node_transfer_with_fee(1, 7, 100, 600);
+        let registration = sample_registration_with_fee(2, 1000);
+        const { assert!(600 * REGISTRATION_SIZE > 1000 * NODE_TRANSFER_SIZE) };
+        add_flagged(&mut mp, &transfer, 600, false, false, false);
+        let tx = TransactionView::from_bytes(registration.as_bytes()).unwrap();
+        assert!(matches!(
+            mp.try_add(tx, 1000, false, false, false),
+            AddResult::Admitted
+        ));
+        assert_eq!(
+            mp.lowest_fee_per_byte_where(|_| true),
+            Some((1000, REGISTRATION_SIZE)),
+            "the higher fee, the lower ratio"
+        );
+        let crc = entry_crc(&mp, transfer.as_bytes());
+        assert_eq!(
+            mp.lowest_fee_per_byte_where(|value| value == crc),
+            Some((600, NODE_TRANSFER_SIZE)),
+            "only the accepted ones"
+        );
+        let deferred = sample_node_transfer(0, 1, 200);
+        add_flagged(&mut mp, &deferred, 1, true, false, false);
+        assert_eq!(
+            mp.lowest_fee_per_byte_where(|_| true),
+            Some((1, NODE_TRANSFER_SIZE)),
+            "a Deferred entry counts"
+        );
+        assert!(mp.lowest_fee_per_byte_where(|_| false).is_none());
     }
 
     /// DEC-373: the scan-pending flag survives every FR33 admission path.
