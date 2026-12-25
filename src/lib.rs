@@ -572,8 +572,8 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
 
     /// Sets the verified bit of every entry whose transaction `pred` accepts,
     /// Deferred or not (DEC-374): the blockchain records a dry-run's report
-    /// that every signature was verified, here FR13's check of its chosen
-    /// candidate. Nothing moves. Returns the number of bits newly set.
+    /// that every signature was verified, here the check of the entry
+    /// FR13 or FR43 chose. Nothing moves. Returns the number of bits newly set.
     pub fn mark_verified_where<F>(&mut self, mut pred: F) -> u16
     where
         F: FnMut(&TransactionView<'_>) -> bool,
@@ -888,7 +888,8 @@ impl<'a, const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Iterator
 }
 
 /// Whether the entry at `slot` precedes the one at `other` in the FR45
-/// priority order. Both slots are occupied: the walk borrows the mempool.
+/// priority order. `false` when either slot is empty or out of range, which a
+/// caller's cursor can be.
 fn ranks_before<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize>(
     mempool: &Mempool<COMPACT_BYTES, MAX_ENTRIES>,
     slot: usize,
@@ -2448,7 +2449,7 @@ mod tests {
     /// DEC-368: a walk over more than 256 entries yields every eligible entry
     /// exactly once, each one ranked before the next by the full FR45 order
     /// (the old 256-bit bitmap indexed out of bounds at slot 256); Deferred
-    /// entries are skipped; a shorter `n` yields a prefix.
+    /// entries are skipped.
     #[test]
     fn top_after_covers_more_than_256_entries_in_priority_order() {
         const MANY_BYTES: usize = if MAX_BLOCK_SIZE > 300 * NODE_TRANSFER_SIZE {
