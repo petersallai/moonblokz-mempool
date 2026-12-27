@@ -50,7 +50,7 @@ use rand_xoshiro::rand_core::{RngCore, SeedableRng};
 /// stays deliberately straightforward for Story 2.1; Story 2.2 may compact this
 /// further if the architecture §6.8 per-entry budget becomes load-bearing.
 #[derive(Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[cfg_attr(any(test, feature = "test-oracle"), derive(PartialEq, Eq))]
 struct IndexEntry {
     // `u32` offsets (DEC-223): the capacity stays at least one block, and a
     // block-size tier above `u16` needs a compact buffer above 64 KB.
@@ -123,6 +123,7 @@ pub enum CapacityPressure {
 /// Const generics:
 /// - `COMPACT_BYTES`: byte-buffer capacity (architecture §5 default: 20160).
 /// - `MAX_ENTRIES`: maximum number of indexed transactions (default: 128).
+#[cfg_attr(any(test, feature = "test-oracle"), derive(PartialEq, Eq))]
 pub struct Mempool<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> {
     compact_buffer: [u8; COMPACT_BYTES],
     index: [Option<IndexEntry>; MAX_ENTRIES],

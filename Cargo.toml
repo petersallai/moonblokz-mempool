@@ -17,6 +17,11 @@ bls-min-pk = ["moonblokz-chain-types/bls-min-pk"]
 block-size-2015 = ["moonblokz-chain-types/block-size-2015"]
 block-size-65536 = ["moonblokz-chain-types/block-size-65536"]
 introspection = []
+# Test oracle: a `PartialEq` of the whole mempool, its random stream included,
+# for the replay tests of the blockchain (FR63, DEC-632). Never enabled in
+# production builds; a downstream crate turns it on from its
+# `[dev-dependencies]` only.
+test-oracle = []
 # The FR64 log records, through the `log` crate (DEC-625). Only
 # `src/logging.rs` and the tests know this feature (DEC-634).
 logging = ["dep:log"]
