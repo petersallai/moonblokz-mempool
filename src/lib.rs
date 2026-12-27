@@ -35,6 +35,8 @@
 //! (DEC-314). Story 7.8 orders FR33's victims by class, non-own Deferred
 //! entries first (DEC-383).
 
+mod logging;
+
 use moonblokz_chain_types::{MAX_BLOCK_SIZE, TransactionView};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::{RngCore, SeedableRng};
@@ -423,6 +425,9 @@ impl<const COMPACT_BYTES: usize, const MAX_ENTRIES: usize> Mempool<COMPACT_BYTES
                 let Some(slot) = self.nth_in(class_own, class_deferred, pick) else {
                     return false; // unreachable: `pick < count`
                 };
+                if let Some(entry) = &self.index[slot] {
+                    logging::evicted(entry_bytes(self, entry));
+                }
                 self.evict_slot(slot);
                 self.compact_after_removal();
                 count -= 1;
@@ -1034,6 +1039,8 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use moonblokz_chain_types::{
         ComplexTransaction, NODE_TRANSFER_SIZE, NodeTransfer, REGISTRATION_SIZE, Registration,
@@ -3293,5 +3300,79 @@ mod tests {
             AddResult::Admitted
         ));
         assert_eq!(class_counts(&mp), [0, 0, 0, 1]);
+    }
+
+    /// This thread's log lines while `run` runs; none without the `logging`
+    /// feature.
+    fn heard(run: impl FnOnce()) -> std::vec::Vec<std::string::String> {
+        std::thread_local! {
+            static LINES: core::cell::RefCell<std::vec::Vec<std::string::String>> =
+                const { core::cell::RefCell::new(std::vec::Vec::new()) };
+        }
+        #[cfg(feature = "logging")]
+        {
+            struct Capture;
+            impl log::Log for Capture {
+                fn enabled(&self, _: &log::Metadata) -> bool {
+                    true
+                }
+                fn log(&self, record: &log::Record) {
+                    let line = std::format!("{} {}", record.level(), record.args());
+                    LINES.with(|lines| lines.borrow_mut().push(line));
+                }
+                fn flush(&self) {}
+            }
+            let _ = log::set_logger(&Capture);
+            log::set_max_level(log::LevelFilter::Trace);
+        }
+        LINES.with(|lines| lines.borrow_mut().clear());
+        run();
+        LINES.with(|lines| lines.take())
+    }
+
+    /// `lines` in a build with records, none in one without.
+    fn records(lines: &[std::string::String]) -> &[std::string::String] {
+        if cfg!(feature = "logging") {
+            lines
+        } else {
+            &[]
+        }
+    }
+
+    fn hex(hash: &[u8]) -> std::string::String {
+        hash.iter().map(|b| std::format!("{b:02x}")).collect()
+    }
+
+    /// FR64: an eviction names the entry that goes, by its own hash, once; a
+    /// removal by the blockchain and a refused arrival name none.
+    #[test]
+    fn an_eviction_names_its_victim() {
+        let mut mp = TestMempool::new_for_test(1, 42);
+        let mut held = std::vec::Vec::new();
+        let mut evictions = 0;
+        for i in 0..40u64 {
+            // Every other one is this node's, so arrivals are refused too.
+            let tx = sample_node_transfer(0, if i % 2 == 0 { 42 } else { 1 }, 100 + i);
+            let view = TransactionView::from_bytes(tx.as_bytes()).expect("parses");
+            let before = held.clone();
+            let lines = heard(|| {
+                let _ = try_add_test_tx(&mut mp, view, false);
+            });
+            held = mp.entries_iter().map(|tx| tx.hash()).collect();
+            let gone: std::vec::Vec<_> = before
+                .iter()
+                .filter(|hash| !held.contains(hash))
+                .map(|hash| {
+                    std::format!(
+                        "DEBUG tx-state tx={} change=evicted cause=capacity block=none",
+                        hex(hash)
+                    )
+                })
+                .collect();
+            evictions += gone.len();
+            assert_eq!(lines, records(&gone), "arrival {i}");
+        }
+        assert!(evictions > 3, "the pool was under pressure: {evictions}");
+        assert!(heard(|| assert!(mp.remove_where(|_| true) > 0)).is_empty());
     }
 }

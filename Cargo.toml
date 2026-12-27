@@ -17,8 +17,8 @@ bls-min-pk = ["moonblokz-chain-types/bls-min-pk"]
 block-size-2015 = ["moonblokz-chain-types/block-size-2015"]
 block-size-65536 = ["moonblokz-chain-types/block-size-65536"]
 introspection = []
-# The FR64 log records, through the `log` crate (DEC-625); none is written yet
-# (Story 11.6).
+# The FR64 log records, through the `log` crate (DEC-625). Only
+# `src/logging.rs` and the tests know this feature (DEC-634).
 logging = ["dep:log"]
 
 [dependencies]
