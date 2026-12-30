@@ -1,3 +1,5 @@
+> **This repository has moved.** MoonBlokz is developed in one repository now: [moonblokz/moonblokz](https://github.com/moonblokz/moonblokz). The content of this one is in [`crates/moonblokz-mempool`](https://github.com/moonblokz/moonblokz/tree/main/crates/moonblokz-mempool), with its history. This copy is archived and no longer changes.
+
 # moonblokz-mempool
 
 Bounded, `no_std`, no-alloc MoonBlokz mempool — a compacted byte-buffer + fixed-size index that holds pending transactions within a fixed memory budget (FR30).
